@@ -1,0 +1,7 @@
+[
+{
+  "directory": "/root/src2_chl/build",
+  "command": "/usr/bin/c++ -Doptimizations_EXPORTS -I/root/src2_chl/../Galaxsim/include/frontend -O3 -DNDEBUG -fPIC -std=gnu++17 -o CMakeFiles/optimizations.dir/ct_entry.cc.o -c /root/src2_chl/ct_entry.cc",
+  "file": "/root/src2_chl/ct_entry.cc"
+}
+]

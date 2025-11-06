@@ -1,0 +1,8 @@
+  808 fspat.o
+ 6552 sHs_d.o
+ 2056 sHs.o
+12576 t8v_d.o
+ 4936 t8v.o
+ 9120 MASTER_d.o
+ 1160 MASTER.o
+37208 total

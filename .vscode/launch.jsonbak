@@ -1,0 +1,42 @@
+{
+    {
+        "version": "0.2.0",
+        "configurations": [
+          {
+            "name": "Launch galaxsim (GDB, Linux)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "/usr/local/Galaxsim/bin/galaxsim",
+            "args": ["case1.v", "-dump_design"],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+              { "name": "OPTIMIZATION_HOME", "value": "${workspaceFolder}/install/lib" }
+            ],
+            "preLaunchTask": "build+install",
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "externalConsole": false,
+            "stopAtEntry": false,
+            "setupCommands": [
+              { "description": "Enable pretty-printing", "text": "-enable-pretty-printing", "ignoreFailures": true },
+              { "description": "Allow pending breakpoints", "text": "set breakpoint pending on" }
+            ],
+            "additionalSOLibSearchPath": "${workspaceFolder}/install/lib"
+          },
+          {
+            "name": "Attach to galaxsim (GDB, Linux)",
+            "type": "cppdbg",
+            "request": "attach",
+            "program": "/usr/local/Galaxsim/bin/galaxsim",
+            "processId": "${command:pickProcess}",
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "additionalSOLibSearchPath": "${workspaceFolder}/install/lib",
+            "setupCommands": [
+              { "description": "Enable pretty-printing", "text": "-enable-pretty-printing", "ignoreFailures": true },
+              { "description": "Allow pending breakpoints", "text": "set breakpoint pending on" }
+            ]
+          }
+        ]
+      }
+}

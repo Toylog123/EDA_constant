@@ -1,0 +1,36 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+      {
+        "name": "Debug galaxsim-CV (compile stage, GDB, Linux)",
+        "type": "cppdbg",
+        "request": "launch",
+        "program": "/usr/local/Galaxsim/bin/galaxsim-CV",
+        "args": ["-x_config_file=${workspaceFolder}/xsim.data/cmd_list"],
+        "cwd": "${workspaceFolder}",
+        "environment": [
+          { "name": "OPTIMIZATION_HOME", "value": "${workspaceFolder}/install/lib" },
+          { "name": "LD_LIBRARY_PATH", "value": "/usr/local/Galaxsim/lib:${workspaceFolder}/install/lib:${env:LD_LIBRARY_PATH}" }
+        ],
+        "preLaunchTask": "build+install",
+        "MIMode": "gdb",
+        "miDebuggerPath": "/usr/bin/gdb",
+        "externalConsole": false,
+        "stopAtEntry": false,
+        "setupCommands": [
+            {
+          "description": "加载 STL 美化打印",
+          "text": "python import sys; sys.path.insert(0, '/usr/share/gcc/python'); from libstdcxx.v6.printers import register_libstdcxx_printers; register_libstdcxx_printers(None)",
+          "ignoreFailures": false
+        },
+
+            { "description": "Enable pretty-printing", "text": "-enable-pretty-printing", "ignoreFailures": true },
+            { "description": "Allow pending breakpoints", "text": "set breakpoint pending on" },
+            { "description": "Show all array elements", "text": "set print elements 0" },
+            { "description": "Pretty print structs/classes", "text": "set print pretty on" },
+            { "description": "Allow auto-load for libstdc++ printers", "text": "set auto-load safe-path /" }
+          ],
+        "additionalSOLibSearchPath": "/usr/local/Galaxsim/lib:${workspaceFolder}/install/lib"
+      }
+    ]
+  }

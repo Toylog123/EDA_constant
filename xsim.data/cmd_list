@@ -1,0 +1,1 @@
+case1_chl.v -dump_design -dump_json -check_design -O /root/src2_chl/xsim -jemalloc=1 -Xcflags=-fPIC

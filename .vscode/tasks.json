@@ -1,0 +1,55 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "clean-build-dir",
+        "type": "shell",
+        "command": "rm -rf build && mkdir -p build"
+      },
+      {
+        "label": "cmake-configure (Debug)",
+        "type": "shell",
+        "command": "cmake",
+        "args": [
+          "-S", ".",
+          "-B", "build",
+          "-DCMAKE_BUILD_TYPE=Debug",
+          "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
+        ],
+        "dependsOn": "clean-build-dir",
+        "problemMatcher": []
+      },
+      {
+        "label": "build+install",
+        "type": "shell",
+        "command": "cmake",
+        "args": [
+          "--build", "build",
+          "--target", "install",
+          "-j"
+        ],
+        "dependsOn": "cmake-configure (Debug)",
+        "problemMatcher": "$gcc"
+      },
+      {
+        "label": "run galaxsim (-dump_design)",
+        "type": "shell",
+        "command": "galaxsim",
+        "args": ["case1.v", "-dump_design"],
+        "options": {
+          "env": {
+            "OPTIMIZATION_HOME": "${workspaceFolder}/install/lib"
+          }
+        },
+        "problemMatcher": []
+      },
+      {
+        "label": "build+install -> run galaxsim",
+        "dependsOrder": "sequence",
+        "dependsOn": [
+          "build+install",
+          "run galaxsim (-dump_design)"
+        ]
+      }
+    ]
+  }
