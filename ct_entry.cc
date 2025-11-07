@@ -100,7 +100,7 @@ public:
         if (!p) return;
 
         opt_concat(p);
-        opt_one_or_zero_expr(p);
+        // opt_one_or_zero_expr(p);
 
 
     //     const int MAX_PASSES = 10;

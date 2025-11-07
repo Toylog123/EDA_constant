@@ -37,7 +37,7 @@ galaxsim case1_chl.v -dump_design  -dump_json -check_design
 
 cp install/lib/liboptimizations.so /root/edacomp_contestant/optLibs/team_chl/
 
-# python3 /root/edacomp_contestant/main.py -run -team team_chl -case Cores_VeeR_EL2
+python3 /root/edacomp_contestant/main.py -run -team team_chl -case openc910_xuantie
 
 # case1 case2 case3 case4 Cores_VeeR_EL2 openc910_xuantie
 
