@@ -262,38 +262,38 @@ public:
     }
     
     // 处理一元表达式 - 继续遍历
-    void VisitXCUnary(XCUnary* unary) override {
-        if (!unary) return;
+    // void VisitXCUnary(XCUnary* unary) override {
+    //     if (!unary) return;
         
-        XCNode* saved_parent = parent_node;
-        parent_node = unary;
+    //     XCNode* saved_parent = parent_node;
+    //     parent_node = unary;
         
-        if (auto* arg = unary->GetArg()) {
-            TraverseNode(arg);
-        }
+    //     if (auto* arg = unary->GetArg()) {
+    //         TraverseNode(arg);
+    //     }
         
-        parent_node = saved_parent;
-    }
+    //     parent_node = saved_parent;
+    // }
     
-    // 处理三元表达式 - 继续遍历
-    void VisitXCTernary(XCTernary* ternary) override {
-        if (!ternary) return;
+    // // 处理三元表达式 - 继续遍历
+    // void VisitXCTernary(XCTernary* ternary) override {
+    //     if (!ternary) return;
         
-        XCNode* saved_parent = parent_node;
-        parent_node = ternary;
+    //     XCNode* saved_parent = parent_node;
+    //     parent_node = ternary;
         
-        if (auto* cond = ternary->GetIfExpr()) {
-            TraverseNode(cond);
-        }
-        if (auto* thenExpr = ternary->GetThenExpr()) {
-            TraverseNode(thenExpr);
-        }
-        if (auto* elseExpr = ternary->GetElseExpr()) {
-            TraverseNode(elseExpr);
-        }
+    //     if (auto* cond = ternary->GetIfExpr()) {
+    //         TraverseNode(cond);
+    //     }
+    //     if (auto* thenExpr = ternary->GetThenExpr()) {
+    //         TraverseNode(thenExpr);
+    //     }
+    //     if (auto* elseExpr = ternary->GetElseExpr()) {
+    //         TraverseNode(elseExpr);
+    //     }
         
-        parent_node = saved_parent;
-    }
+    //     parent_node = saved_parent;
+    // }
 };
 
 inline void opt_one_or_zero_expr(XCProcess* p) {

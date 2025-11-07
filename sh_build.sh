@@ -35,9 +35,11 @@ echo "[INFO] OPTIMIZATION_HOME set to: $OPTIMIZATION_HOME"
 
 galaxsim case1_chl.v -dump_design  -dump_json -check_design
 
+# ./xsim
+
 cp install/lib/liboptimizations.so /root/edacomp_contestant/optLibs/team_chl/
 
-python3 /root/edacomp_contestant/main.py -run -team team_chl -case openc910_xuantie
+python3 /root/edacomp_contestant/main.py -run -team team_chl
 
 # case1 case2 case3 case4 Cores_VeeR_EL2 openc910_xuantie
 

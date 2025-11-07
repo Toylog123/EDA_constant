@@ -97,159 +97,163 @@ public:
 
 
     void VisitXCProcess(XCProcess* p) override {
+        // return;
         if (!p) return;
 
         opt_concat(p);
-        // opt_one_or_zero_expr(p);
+        opt_one_or_zero_expr(p);
+        return;
 
-
-    //     const int MAX_PASSES = 10;
-    //     bool changed = true;
-    //     int passNum = 0;
+        const int MAX_PASSES = 10;
+        bool changed = true;
+        int passNum = 0;
 
         
 
-    //     while (changed && passNum < MAX_PASSES) {
-    //         passNum++;
-    //         changed = false;
+        while (changed && passNum < MAX_PASSES) {
+            passNum++;
+            changed = false;
 
-    //         if (DF_VERBOSE()) {
-    //             std::cout << "[Round " << passNum<<"]" << std::endl;
-    //         }
+            if (DF_VERBOSE()) {
+                std::cout << "[Round " << passNum<<"]" << std::endl;
+            }
 
-    //         // 1) 每次优化后重新构建 CFG（因为AST可能已被修改）
-    //         CFG g;
-    //         if (!buildCFG(p, g)) {
-    //             // CFG为空，无法继续优化
-    //             break;
-    //         }
+            // 1) 每次优化后重新构建 CFG（因为AST可能已被修改）
+            CFG g;
+            if (!buildCFG(p, g)) {
+                // CFG为空，无法继续优化
+                break;
+            }
             
-    //         if (DF_VERBOSE()) {
-    //             std::ofstream ofs("./cfg.step." + std::to_string(++stepCount));
-    //             g.dump_to_file(ofs);
-    //             ofs.flush();
-    //             ofs.close();
-    //         }
+            if (DF_VERBOSE()) {
+                std::ofstream ofs("./cfg.step." + std::to_string(++stepCount));
+                g.dump_to_file(ofs);
+                ofs.flush();
+                ofs.close();
+            }
             
-    //         //输出CFG到控制台，统计结果。
-    //         // if(DF_VERBOSE())
-    //         //     g.dump_to_console();
+            //输出CFG到控制台，统计结果。
+            // if(DF_VERBOSE())
+            //     g.dump_to_console();
             
 
-    //         ///////////////////////////////构建RD流图////////////////////////////////////
-    //         Solver<Def,DefHash> rd(g, Direction::Forward,  MeetOp::Union);
-    //         rd.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
-    //             computeGenRD(bb, S);
-    //         });
-    //         // 在所有 GEN 计算完后，计算所有块的 KILL
-    //         computeKillRD(g, rd.states);
-    //         rd.solve();
+            ///////////////////////////////构建RD流图////////////////////////////////////
+            Solver<Def,DefHash> rd(g, Direction::Forward,  MeetOp::Union);
+            rd.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
+                computeGenRD(bb, S);
+            });
+            // 在所有 GEN 计算完后，计算所有块的 KILL
+            computeKillRD(g, rd.states);
+            rd.solve();
 
-    //         //***************************基于RD流图的优化**********************************
-    //         bool constChanged = ConstantOptimizer::optimize(p, g, rd.states);
-    //         // bool copyChanged  = CopyPropagator::propagate(p, g, rd.states);
+            //***************************基于RD流图的优化**********************************
+            bool constChanged = ConstantOptimizer::optimize(p, g, rd.states);
+            // bool copyChanged  = CopyPropagator::propagate(p, g, rd.states);
 
-    //         // 如果常量传播修改了AST，需要重新生成CFG
-    //         if (constChanged) {
-    //             if (DF_VERBOSE()) {
-    //                 std::cout << "[Pass " << passNum << "] Constant propagation changed AST, rebuilding CFG...\n";
-    //             }
-    //             if (!buildCFG(p, g)) {
-    //                 break;
-    //             }
-    //         }
+            // 如果常量传播修改了AST，需要重新生成CFG
+            if (constChanged) {
+                if (DF_VERBOSE()) {
+                    std::cout << "[Pass " << passNum << "] Constant propagation changed AST, rebuilding CFG...\n";
+                }
+                if (!buildCFG(p, g)) {
+                    break;
+                }
+            }
 
-    //         ///////////////////////////////构建LV流图////////////////////////////////////
-    //         Solver<VarRef,VarHash> lv(g, Direction::Backward, MeetOp::Union);
-    //         lv.initialize([&](BasicBlock& bb, Solver<VarRef,VarHash>::State& S){
-    //             computeGenKillLV(bb, S);
-    //         });
-    //         lv.solve();
+            ///////////////////////////////构建LV流图////////////////////////////////////
+            Solver<VarRef,VarHash> lv(g, Direction::Backward, MeetOp::Union);
+            lv.initialize([&](BasicBlock& bb, Solver<VarRef,VarHash>::State& S){
+                computeGenKillLV(bb, S);
+            });
+            lv.solve();
 
-    //         /*****************************基于LV流图的优化********************************** */
-    //         bool lv_all_empty = true;
-    //         for (auto &up : g.blocks) {
-    //             auto &S = lv.states[up->id];
-    //             if (!S.IN.empty() || !S.OUT.empty()) {
-    //                 lv_all_empty = false;
-    //                 break;
-    //             }
-    //         }
-    //         bool deadChanged = false;
-    //         if (!lv_all_empty) {
-    //             deadChanged = DeadCodeEliminator::eliminate(p, g, lv.states);
-    //         } else if (DF_VERBOSE()) {
-    //             std::cout << "[Pass " << passNum << "] LV is empty → skip DCE.\n";
-    //         }
+            /*****************************基于LV流图的优化********************************** */
+            bool lv_all_empty = true;
+            for (auto &up : g.blocks) {
+                auto &S = lv.states[up->id];
+                if (!S.IN.empty() || !S.OUT.empty()) {
+                    lv_all_empty = false;
+                    break;
+                }
+            }
+            bool deadChanged = false;
+            if (!lv_all_empty) {
+                deadChanged = DeadCodeEliminator::eliminate(p, g, lv.states);
+            } else if (DF_VERBOSE()) {
+                std::cout << "[Pass " << passNum << "] LV is empty → skip DCE.\n";
+            }
 
-    //         // 如果死代码消除修改了AST，需要重新生成CFG
-    //         if (deadChanged) {
-    //             if (DF_VERBOSE()) {
-    //                 std::cout << "[Pass " << passNum << "] Dead code elimination changed AST, rebuilding CFG...\n";
-    //             }
-    //             if (!buildCFG(p, g)) {
-    //                 break;
-    //             }
-    //         }
+            // 如果死代码消除修改了AST，需要重新生成CFG
+            if (deadChanged) {
+                if (DF_VERBOSE()) {
+                    std::cout << "[Pass " << passNum << "] Dead code elimination changed AST, rebuilding CFG...\n";
+                }
+                if (!buildCFG(p, g)) {
+                    break;
+                }
+            }
 
-    //         /////////////////////////////构建AE流图////////////////////////////////////
+            /////////////////////////////构建AE流图////////////////////////////////////
 
-    //         // 第一步：收集所有表达式（ALL_EXPR）
-    //         std::unordered_set<ExprKey, ExprKeyHash> allExprs;
-    //         collectAllExprs(g, allExprs);
+            // 第一步：收集所有表达式（ALL_EXPR）
+            std::unordered_set<ExprKey, ExprKeyHash> allExprs;
+            collectAllExprs(g, allExprs);
             
-    //         // 第二步：构建可用表达式流图
-    //         Solver<ExprKey,ExprKeyHash> ae(g, Direction::Forward, MeetOp::Intersection);
-    //         ae.initialize([&](BasicBlock& bb, Solver<ExprKey,ExprKeyHash>::State& S){
-    //             computeGenKillAE(bb, S, allExprs);
-    //         });
-    //         ae.solve();
+            // 第二步：构建可用表达式流图
+            Solver<ExprKey,ExprKeyHash> ae(g, Direction::Forward, MeetOp::Intersection);
+            ae.initialize([&](BasicBlock& bb, Solver<ExprKey,ExprKeyHash>::State& S){
+                computeGenKillAE(bb, S, allExprs);
+            });
+            ae.solve();
 
-    //         if(DF_VERBOSE()){
-    //             // rd.dump(std::cout);
-    //             // lv.dump(std::cout);
-    //             // ae.dump(std::cout);
-    //         }
+            if(DF_VERBOSE()){
+                // rd.dump(std::cout);
+                // lv.dump(std::cout);
+                // ae.dump(std::cout);
+            }
             
-    //         /*****************************基于AE流图的优化********************************** */
-    //         bool loopChanged = false;
-    //         if (passNum == 1) {
-    //             // 重新构建 RD 流图，用于循环不变量外提
-    //             Solver<Def,DefHash> rd_for_loop(g, Direction::Forward,  MeetOp::Union);
-    //             rd_for_loop.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
-    //                 computeGenRD(bb, S);
-    //             });
-    //             // 在所有 GEN 计算完后，计算所有块的 KILL
-    //             computeKillRD(g, rd_for_loop.states);
-    //             rd_for_loop.solve();
+            /*****************************基于AE流图的优化********************************** */
+            bool loopChanged = false;
+            if (passNum == 1) {
+                // 重新构建 RD 流图，用于循环不变量外提
+                Solver<Def,DefHash> rd_for_loop(g, Direction::Forward,  MeetOp::Union);
+                rd_for_loop.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
+                    computeGenRD(bb, S);
+                });
+                // 在所有 GEN 计算完后，计算所有块的 KILL
+                computeKillRD(g, rd_for_loop.states);
+                rd_for_loop.solve();
 
-    //             loopChanged = LoopInvariantMotion::hoist(p, g, ae.states, rd_for_loop.states);
-    //         }
+                loopChanged = LoopInvariantMotion::hoist(p, g, ae.states, rd_for_loop.states);
+            }
 
-    //         // 如果循环不变量外提修改了AST，需要重新生成CFG
-    //         if (loopChanged) {
-    //             if (DF_VERBOSE()) {
-    //                 std::cout << "[Pass " << passNum << "] Loop invariant motion changed AST, rebuilding CFG...\n";
-    //             }
-    //             if (!buildCFG(p, g)) {
-    //                 break;
-    //             }
-    //         }
+            // 如果循环不变量外提修改了AST，需要重新生成CFG
+            if (loopChanged) {
+                if (DF_VERBOSE()) {
+                    std::cout << "[Pass " << passNum << "] Loop invariant motion changed AST, rebuilding CFG...\n";
+                }
+                if (!buildCFG(p, g)) {
+                    break;
+                }
+            }
             
-    //         changed =  constChanged || deadChanged || loopChanged;
+            changed =  constChanged || deadChanged || loopChanged;
 
-    //         if (!changed) {
-    //             if (DF_VERBOSE())
-    //                 std::cout << "[Pass " << passNum << "] no more changes, break.\n";
-    //             break;
-    //         }
-    //     }
+            if (!changed) {
+                if (DF_VERBOSE())
+                    std::cout << "[Pass " << passNum << "] no more changes, break.\n";
+                break;
+            }
+        }
 
-    //     if (passNum >= MAX_PASSES) {
-    //         if(DF_VERBOSE())
-    //             std::cout << "[Process " << (void*)p << "] reached MAX_PASSES\n";
+        if (passNum >= MAX_PASSES) {
+            if(DF_VERBOSE())
+                std::cout << "[Process " << (void*)p << "] reached MAX_PASSES\n";
             
-    //     }
+        }
+
+
+
     }
 };
 
