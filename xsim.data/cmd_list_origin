@@ -1,1 +1,0 @@
-case1_chl.v -dump_design -dump_json -check_design

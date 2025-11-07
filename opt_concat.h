@@ -132,7 +132,7 @@ static void SimplifyAssignRHS(XCStmt* owner_stmt) {
 }
 
 // 全模块 pass：遍历所有进程、语句并规约
-void ClearRedundantConcat(XCProcess* mod){
+inline void opt_concat(XCProcess* mod){
     // std::cout << "start ClearRedundantConnections.." << std::endl;
     if (!mod) return;
 

@@ -4,6 +4,30 @@
 namespace df {
 using namespace frontend::xcdb;
 
+// =======================================================
+// 前向声明
+// =======================================================
+class ProcCFGBuilder;
+
+// =======================================================
+// 偷 ProcCFGBuilder::TraverseNode
+// =======================================================
+using foo = void (XCVisitor::*)(XCNode*);
+template <foo Member>
+class theft {
+public:
+    friend void steal(XCVisitor& _t, XCNode* node) {
+        (_t.*Member)(node);
+    }
+};
+void steal(XCVisitor& _t, XCNode* node);
+
+
+
+
+
+
+
 // 一个 Listener：把一个过程块里的语句串成基本块，条件/循环建分支与回边
 class ProcCFGBuilder : public XCListener {
 public:
@@ -89,16 +113,20 @@ public:
 
     // for/init;cond;step body
     void VisitXCFor(XCFor* s) {
-        // 简化模型：init 顺序插入；cond/step 归入循环头
-        TraverseNode(s->GetBody());
-        auto head = cur;
-        addStmt(s); // 把 cond/step 作为一个“头部”语句（保留调试信息）
+        // 保存前面的顺序语句块，创建一个新的循环头块
+        auto prev = cur;
+        auto head = G.newBlock();
+        link(prev, head);  // 前面的块连接到循环头
+        cur = head;
+        addStmt(s); // 条件判断放在循环头块
         auto body = G.newBlock();
         link(head, body);
         cur = body;
+        // 简化模型：init 顺序插入；cond/step 归入循环头
         TraverseNode(s->GetBody());
         link(cur, head); // 回边
-
+        
+        // false 走向退出
         auto exit = G.newBlock();
         link(head, exit);
         cur = exit;
@@ -115,6 +143,37 @@ private:
         b->pred.push_back(a);
     }
 };
+
+
+// =======================================================
+// 模板实例化（需要在类定义之后）
+// =======================================================
+template class theft<&ProcCFGBuilder::TraverseNode>;
+
+// =======================================================
+// 构建CFG的函数
+// =======================================================
+// 从 XCProcess 构建 CFG，每次优化修改AST后，需要重新生成CFG
+inline bool buildCFG(XCProcess* p, CFG& g) {
+    if (!p) return false;
+    
+    // 清空之前的CFG
+    g.blocks.clear();
+    g.entry = nullptr;
+    g.exit = nullptr;
+    
+    // 构建新的CFG
+    ProcCFGBuilder builder(g);
+    steal(builder, p);
+    builder.finish();
+    
+    // 如果CFG为空，返回false
+    if (g.blocks.empty()) {
+        return false;
+    }
+    
+    return true;
+}
 
 } // namespace df
 // ```

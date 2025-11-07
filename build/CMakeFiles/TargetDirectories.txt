@@ -1,7 +1,0 @@
-/root/src2_chl/build/CMakeFiles/optimizations.dir
-/root/src2_chl/build/CMakeFiles/edit_cache.dir
-/root/src2_chl/build/CMakeFiles/rebuild_cache.dir
-/root/src2_chl/build/CMakeFiles/list_install_components.dir
-/root/src2_chl/build/CMakeFiles/install.dir
-/root/src2_chl/build/CMakeFiles/install/local.dir
-/root/src2_chl/build/CMakeFiles/install/strip.dir

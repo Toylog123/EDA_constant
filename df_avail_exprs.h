@@ -88,7 +88,20 @@ inline void collectOperandsRecursive(XCExpr* e, std::vector<const void*>& operan
         collectOperandsRecursive(ternary->GetIfExpr(), operands);
         collectOperandsRecursive(ternary->GetThenExpr(), operands);
         collectOperandsRecursive(ternary->GetElseExpr(), operands);
-    }
+    } else if (auto *indexed = dynamic_cast<XCIndexedExpr*>(e)) {
+        // 数组索引表达式：如 a[i]，需要同时收集数组名 a 和索引表达式 i
+        // 1. 处理前缀（数组名 a）
+        if (auto* prefix = indexed->GetPrefix()) {
+            collectOperandsRecursive(prefix, operands);
+        }
+        // 2. 递归处理所有索引表达式（如 i）
+        const auto& indexes = indexed->GetIndexes();
+        for (XCExpr* indexExpr : indexes) {
+            if (indexExpr) {
+                collectOperandsRecursive(indexExpr, operands);
+            }
+        }
+    } 
     // 对于其他类型的表达式，暂时跳过（可以后续扩展）
 }
 
@@ -177,9 +190,14 @@ inline void collectAllExprs(const CFG& cfg,
                 if (toExprKey(ca->GetRight(), key)) {
                     allExprs.insert(key);
                 }
+            } else if (auto* force = dynamic_cast<XCForce*>(stmt)) {
+                ExprKey key{};
+                if (toExprKey(force->GetRight(), key)) {
+                    allExprs.insert(key);
+                }
             }
             
-            // 收集条件表达式（if、while等）
+            // 收集条件表达式中的赋值语句（if、while等）
             if (auto* ifelse = dynamic_cast<XCIfElse*>(stmt)) {
                 if (auto* cond = ifelse->GetIfExpr()) {
                     ExprKey key{};
@@ -207,37 +225,47 @@ inline void computeGenKillAE(BasicBlock& bb,
     S.GEN.clear();
     S.KILL.clear();
     
-    // 第一步：收集本块中定义的所有变量
-    std::unordered_set<const void*> defsInBlock;
+    // 第一步：收集本块中改变的所有变量(待完善)
+    std::unordered_set<const void*> changedVarsInBlock;
     for (auto& sref : bb.stmts) {
-        XCStmt* stmt = nullptr;
-        if (sref.stmt->IsStmt()) {
-            stmt = sref.stmt->AsStmt();
+        if(sref.stmt->IsStmt()){
+            XCStmt* stmt = sref.stmt->AsStmt();
+            // 收集定义的变量
+            if (auto* ba = dynamic_cast<XCBlockingAssign*>(stmt)) {
+                if (auto v = pickDefinedVar(ba->GetLeft())) {
+                    changedVarsInBlock.insert(v);
+                }
+            } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(stmt)) {
+                if (auto v = pickDefinedVar(nba->GetLeft())) {
+                    changedVarsInBlock.insert(v);
+                }
+            } else if (auto* ca = dynamic_cast<XCAssign*>(stmt)) {
+                if (auto v = pickDefinedVar(ca->GetLeft())) {
+                    changedVarsInBlock.insert(v);
+                }
+            } else if (auto* force = dynamic_cast<XCForce*>(stmt)) {
+                if (auto v = pickDefinedVar(force->GetLeft())) {
+                    changedVarsInBlock.insert(v);
+                }
+            }
+
+        }else if(sref.stmt->IsFor()){
+            XCFor* forStmt = sref.stmt->AsFor();
+            if (auto* cond = forStmt->GetCondition()) {
+                std::cout<<"遇到 for 条件语句需要完善(其改变了变量值): "<<cond->GetPrettyPrintedString()<<std::endl;
+                exit(-1);
+            }
+
         }
-        if (!stmt) continue;
         
-        // 收集定义的变量
-        if (auto* ba = dynamic_cast<XCBlockingAssign*>(stmt)) {
-            if (auto v = pickDefinedVar(ba->GetLeft())) {
-                defsInBlock.insert(v);
-            }
-        } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(stmt)) {
-            if (auto v = pickDefinedVar(nba->GetLeft())) {
-                defsInBlock.insert(v);
-            }
-        } else if (auto* ca = dynamic_cast<XCAssign*>(stmt)) {
-            if (auto v = pickDefinedVar(ca->GetLeft())) {
-                defsInBlock.insert(v);
-            }
-        }
     }
     
     // 第二步：计算KILL(B)
-    // KILL(B) = 所有表达式中，操作数包含defsInBlock中变量的表达式
+    // KILL(B) = 所有表达式中，操作数包含changedVarsInBlock中变量的表达式
     for (const auto& expr : allExprs) {
         // 检查表达式的操作数是否包含被定义的变量
         for (auto* var : expr.operands) {
-            if (defsInBlock.count(var)) {
+            if (changedVarsInBlock.count(var)) {
                 // 表达式的操作数包含被定义的变量，该表达式被杀死
                 S.KILL.insert(expr);
                 break;

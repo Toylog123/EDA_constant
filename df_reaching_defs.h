@@ -70,6 +70,7 @@
 
 #pragma once
 #include "df_framework.h"
+#include "util.h"
 
 namespace df {
 using namespace frontend::xcdb;
@@ -322,38 +323,7 @@ inline const XCExpr* getDefLValue(const Def& def) {
     return nullptr;
 }
 
-// 收集一条赋值里的 LHS “被定义对象”
-// 参考 df_live_vars.h 中的 LVGetBaseVar 实现，确保能处理各种表达式类型
-inline const void* pickDefinedVar(XCExpr* lval) {
-    if (!lval) return nullptr;
-    
-    // 1) XCSelectedName：obj.field 这种结构体/类成员访问
-    //    例如：obj.field[i] = value，prefix 是 obj.field
-    if (auto *sel = dynamic_cast<XCSelectedName*>(lval)) {
-        return sel->GetTarget();
-    }
-    if (auto *sel2 = dynamic_cast<experimental::XCSelectedNameV2*>(lval)) {
-        return sel2->GetTarget();
-    }
-    
-    // 2) 典型：XCRefExpr 指到 XCBaseSig/XCVar
-    if (auto *ref = dynamic_cast<XCRefExpr*>(lval)) {
-        return ref->GetTarget();
-    }
-    
-    // 3) 数组索引表达式：arr[i] = value 视为对 arr 的定义（保守方法）
-    //    递归处理前缀，支持以下情况：
-    //    - arr[i] -> prefix 是 XCRefExpr (arr)
-    //    - arr[i][j] -> prefix 是另一个 XCIndexedExpr (arr[i])
-    //    - obj.field[i] -> prefix 是 XCSelectedName (obj.field)
-    if (auto *idx = dynamic_cast<XCIndexedExpr*>(lval)) {
-        if (auto *prefix = idx->GetPrefix()) {
-            return pickDefinedVar(prefix);  // 递归处理前缀
-        }
-    }
-    
-    return nullptr;
-}
+
 
 // 为 RD 计算每个基本块的 GEN/KILL
 inline void computeGenRD(BasicBlock& bb, typename Solver<Def,DefHash>::State& S) {

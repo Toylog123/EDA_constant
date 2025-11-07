@@ -1,1 +1,0 @@
-/usr/bin/c++ -fPIC -O3 -DNDEBUG -shared -Wl,-soname,liboptimizations.so -o liboptimizations.so CMakeFiles/optimizations.dir/ct_entry.cc.o   -L/root/src2_chl/../Galaxsim/lib  -Wl,-rpath,/root/src2_chl/../Galaxsim/lib::::::::: -lfrontend 
