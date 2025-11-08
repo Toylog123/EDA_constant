@@ -7,7 +7,6 @@
 #include <cstdlib>
 #include <fstream>
 
-#include "opt_alway.h"
 #include "opt_concat.h"
 #include "opt_one_or_zero_expr.h"
 #include "opt_constant.h"
@@ -25,6 +24,8 @@
 // #include "df_optimizer_impl.h"
 #include "ast/node/xc_design.h"
 #include "ast/api/xc_visitor.h"
+#include "ast/node/xc_scope.h"
+#include "util.h"
 
 using namespace frontend::xcdb;
 using namespace df;
@@ -69,6 +70,7 @@ class DesignWalker : public XCVisitor {
     int lib_num=0;
     int mod_num=0;
     int proc_num=0;
+    std::unordered_set<const void*> currentGlobalVars;  // 当前module的全局变量集合
 public:
     void VisitXCDesign(XCDesign* d) override {
         // if (DF_VERBOSE()) {
@@ -80,8 +82,17 @@ public:
             for (auto mod : lib->GetModules()) {
                 if(DF_VERBOSE())
                     std::cout<<"\t\t XCModule ID: "<<mod_num++<<std::endl;
-                // opt_always(mod);
+                
             // mod->Accept(pass);
+                
+                // 在module级别收集全局变量
+                currentGlobalVars.clear();
+                collectGlobalVars(mod, currentGlobalVars);
+                
+                if(DF_VERBOSE()) {
+                    std::cout << "\t\t\t Global variables count: " << currentGlobalVars.size() << std::endl;
+                }
+                
                 for (auto proc : mod->GetProcesses()) {
                     if(DF_VERBOSE())
                         std::cout<<"\t\t XCProcess ID: "<<proc_num++<<std::endl;
@@ -97,29 +108,46 @@ public:
 
 
     void VisitXCProcess(XCProcess* p) override {
+        // std::cout<<"VisitXCProcess:-"<<p->GetPrettyPrintedString()<<std::endl;
+        
         // return;
         if (!p) return;
+        
+        // 检查process是否在函数内部，如果是则跳过优化
+        XCScope* upperScope = p->GetUpperScope();
+        while (upperScope) {
+            if (dynamic_cast<XCFunc*>(upperScope)) {
+                // 在函数内部，跳过优化
+                if (DF_VERBOSE()) {
+                    std::cout << "\t\t\t Skipping process in function" << std::endl;
+                }
+                return;
+            }
+            upperScope = upperScope->GetUpperScope();
+        }
 
         opt_concat(p);
         opt_one_or_zero_expr(p);
-        return;
+        // return;
 
         const int MAX_PASSES = 10;
-        bool changed = true;
+        bool changed;
+        bool one_circle_changed=true;
         int passNum = 0;
-
+        CFG g;
         
 
-        while (changed && passNum < MAX_PASSES) {
+        while (one_circle_changed && passNum < MAX_PASSES) {
             passNum++;
             changed = false;
+            one_circle_changed=false;
 
             if (DF_VERBOSE()) {
                 std::cout << "[Round " << passNum<<"]" << std::endl;
             }
 
             // 1) 每次优化后重新构建 CFG（因为AST可能已被修改）
-            CFG g;
+            
             if (!buildCFG(p, g)) {
                 // CFG为空，无法继续优化
                 break;
@@ -132,12 +160,18 @@ public:
                 ofs.close();
             }
             
-            //输出CFG到控制台，统计结果。
-            // if(DF_VERBOSE())
-            //     g.dump_to_console();
+            // 输出CFG到控制台，统计结果。
+            if(DF_VERBOSE())
+                g.dump_to_console();
+
+            // if(DF_VERBOSE()){
+            //     // rd.dump(std::cout);
+            //     // lv.dump(std::cout);
+            //     // ae.dump(std::cout);
+            // }
             
 
-            ///////////////////////////////构建RD流图////////////////////////////////////
+            //////////////////////////////////////////////////////构建RD流图///////////////////////////////////////////////////////////
             Solver<Def,DefHash> rd(g, Direction::Forward,  MeetOp::Union);
             rd.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
                 computeGenRD(bb, S);
@@ -147,20 +181,24 @@ public:
             rd.solve();
 
             //***************************基于RD流图的优化**********************************
-            bool constChanged = ConstantOptimizer::optimize(p, g, rd.states);
-            // bool copyChanged  = CopyPropagator::propagate(p, g, rd.states);
+            changed= ConstantOptimizer::optimize(p, g, rd.states, currentGlobalVars);
+            // changed= CopyPropagator::propagate(p, g, rd.states) || changed;
 
             // 如果常量传播修改了AST，需要重新生成CFG
-            if (constChanged) {
-                if (DF_VERBOSE()) {
-                    std::cout << "[Pass " << passNum << "] Constant propagation changed AST, rebuilding CFG...\n";
-                }
-                if (!buildCFG(p, g)) {
-                    break;
-                }
+            if (changed) {
+                one_circle_changed=true;
+                // if (DF_VERBOSE()) {
+                //     std::cout << "[Pass " << passNum << "] Constant propagation changed AST, rebuilding CFG...\n";
+                // }
+                // if (!buildCFG(p, g)) {
+                //     break;
+                // }
+                // changed=false;
             }
 
-            ///////////////////////////////构建LV流图////////////////////////////////////
+            
+
+            //////////////////////////////////////////////////////构建LV流图///////////////////////////////////////////////////////////
             Solver<VarRef,VarHash> lv(g, Direction::Backward, MeetOp::Union);
             lv.initialize([&](BasicBlock& bb, Solver<VarRef,VarHash>::State& S){
                 computeGenKillLV(bb, S);
@@ -176,24 +214,26 @@ public:
                     break;
                 }
             }
-            bool deadChanged = false;
+            
             if (!lv_all_empty) {
-                deadChanged = DeadCodeEliminator::eliminate(p, g, lv.states);
+                changed = DeadCodeEliminator::eliminate(p, g, lv.states, currentGlobalVars);
             } else if (DF_VERBOSE()) {
                 std::cout << "[Pass " << passNum << "] LV is empty → skip DCE.\n";
             }
 
             // 如果死代码消除修改了AST，需要重新生成CFG
-            if (deadChanged) {
+            if (changed) {
+                one_circle_changed=true;
                 if (DF_VERBOSE()) {
                     std::cout << "[Pass " << passNum << "] Dead code elimination changed AST, rebuilding CFG...\n";
                 }
                 if (!buildCFG(p, g)) {
                     break;
                 }
+                changed=false;
             }
 
-            /////////////////////////////构建AE流图////////////////////////////////////
+            ////////////////////////////////////////////////////构建AE流图///////////////////////////////////////////////////////////
 
             // 第一步：收集所有表达式（ALL_EXPR）
             std::unordered_set<ExprKey, ExprKeyHash> allExprs;
@@ -206,14 +246,10 @@ public:
             });
             ae.solve();
 
-            if(DF_VERBOSE()){
-                // rd.dump(std::cout);
-                // lv.dump(std::cout);
-                // ae.dump(std::cout);
-            }
+            // 
             
             /*****************************基于AE流图的优化********************************** */
-            bool loopChanged = false;
+            
             if (passNum == 1) {
                 // 重新构建 RD 流图，用于循环不变量外提
                 Solver<Def,DefHash> rd_for_loop(g, Direction::Forward,  MeetOp::Union);
@@ -224,33 +260,18 @@ public:
                 computeKillRD(g, rd_for_loop.states);
                 rd_for_loop.solve();
 
-                loopChanged = LoopInvariantMotion::hoist(p, g, ae.states, rd_for_loop.states);
-            }
-
-            // 如果循环不变量外提修改了AST，需要重新生成CFG
-            if (loopChanged) {
-                if (DF_VERBOSE()) {
-                    std::cout << "[Pass " << passNum << "] Loop invariant motion changed AST, rebuilding CFG...\n";
-                }
-                if (!buildCFG(p, g)) {
-                    break;
+                changed = LoopInvariantMotion::hoist(p, g, ae.states, rd_for_loop.states, currentGlobalVars);
+                if (changed){
+                    one_circle_changed=true;
                 }
             }
-            
-            changed =  constChanged || deadChanged || loopChanged;
 
-            if (!changed) {
-                if (DF_VERBOSE())
-                    std::cout << "[Pass " << passNum << "] no more changes, break.\n";
-                break;
-            }
+            // std::cout<<"--------------------------------"<<std::endl;
+
         }
 
-        if (passNum >= MAX_PASSES) {
-            if(DF_VERBOSE())
-                std::cout << "[Process " << (void*)p << "] reached MAX_PASSES\n";
-            
-        }
+        
+
 
 
 
@@ -277,7 +298,7 @@ extern "C" void CTOptimizations(frontend::xcdb::XCDesign* design) {
     w.VisitXCDesign(design);
 
     if(DF_VERBOSE())
-        std::cout << "[CTOptimizations] done.\n";
+        std::cout << "[version 1.0.0 CTOptimizations] done.\n";
 }
 
 struct Pass : XCListener {

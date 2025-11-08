@@ -4,6 +4,8 @@
 #include "ast/node/xc_node.h"
 #include "ast/node/xc_stmt.h"
 #include "ast/node/xc_expr.h"
+#include "ast/node/xc_scope.h"
+#include "ast/node/xc_design.h"
 #include <unordered_set>
 
 using namespace frontend::xcdb;
@@ -331,7 +333,73 @@ inline void collectVarRefsOnly(XCNode* node, std::unordered_set<const void*>& va
     }
 }
 
-// 便捷函数：只收集定义的变量（不收集引用的变量）
+// 收集module级别的全局变量
+// 全局变量是指定义在 module 层面，而不是在任何 process 或其子 scope 中的变量
+inline void collectGlobalVars(XCModule* mod, std::unordered_set<const void*>& globalVars) {
+    if (!mod) return;
+    
+    // 收集module scope中定义的所有信号/变量
+    const auto& sigs = mod->GetSigs();
+    for (auto* sig : sigs) {
+        if (!sig) continue;
+        
+        // 检查变量是否定义在module级别（不在任何process中）
+        XCScope* varScope = nullptr;
+        if (auto* baseSig = dynamic_cast<XCBaseSig*>(sig)) {
+            varScope = baseSig->GetUpperScope();
+        } else if (auto* node = dynamic_cast<XCNode*>(sig)) {
+            varScope = node->GetUpperScope();
+        }
+        
+        if (!varScope) continue;
+        
+        // 检查是否定义在module级别（不是在任何process的scope中）
+        bool isGlobal = true;
+        XCScope* current = varScope;
+        while (current) {
+            // 如果向上遍历到module，说明是全局变量
+            if (dynamic_cast<XCModule*>(current)) {
+                // 检查是否在任何process的scope中
+                // 遍历所有process，检查变量是否在process scope或其子scope中
+                for (auto* proc : mod->GetProcesses()) {
+                    if (!proc) continue;
+                    XCBlock* procScope = nullptr;
+                    if (auto* procStmt = proc->GetStmt()) {
+                        if (auto* be = dynamic_cast<XCBeginEnd*>(procStmt)) {
+                            procScope = be->GetBlockScope();
+                        }
+                    }
+                    if (!procScope) continue;
+                    
+                    // 检查变量是否在process scope或其子scope中
+                    XCScope* checkScope = varScope;
+                    while (checkScope) {
+                        if (checkScope == procScope) {
+                            isGlobal = false;
+                            break;
+                        }
+                        checkScope = checkScope->GetUpperScope();
+                    }
+                    if (!isGlobal) break;
+                }
+                break;
+            }
+            current = current->GetUpperScope();
+        }
+        
+        if (isGlobal) {
+            globalVars.insert(sig);
+        }
+    }
+}
+
+// 检查变量是否是全局变量（使用预收集的全局变量集合）
+// 这个函数比原来的实现更高效，因为不需要每次都遍历scope
+inline bool isGlobalVariable(const void* var, const std::unordered_set<const void*>& globalVars) {
+    if (!var) return false;
+    return globalVars.count(var) > 0;
+}
+
 // 输入统一为 XCNode*，递归遍历所有子节点收集被赋值的变量
 inline void collectDefinedVars(XCNode* node, std::unordered_set<const void*>& vars) {
     if (!node) return;

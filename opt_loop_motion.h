@@ -32,7 +32,8 @@ class LoopInvariantMotion {
         static bool hoist(XCProcess* proc,
                          CFG& cfg,
                          const std::unordered_map<int, Solver<ExprKey,ExprKeyHash>::State>& aeStates,
-                         const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates) {
+                         const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates,
+                         const std::unordered_set<const void*>& globalVars) {
             bool changed = false;
             
             // 1. 识别循环：查找有回边的基本块（循环头）
@@ -83,7 +84,7 @@ class LoopInvariantMotion {
             
             // 3. 对每个循环头，识别循环体并外提不变量
             for (auto* header : loopHeaders) {
-                changed = hoistFromLoop(header, cfg, aeStates, rdStates) || changed;
+                changed = hoistFromLoop(proc, header, cfg, aeStates, rdStates, globalVars) || changed;
             }
             
             return changed;
@@ -109,10 +110,12 @@ class LoopInvariantMotion {
         }
         
         // 从循环中外提不变量（不依赖 IN(header)）
-        static bool hoistFromLoop(BasicBlock* header,
+        static bool hoistFromLoop(XCProcess* proc,
+                                  BasicBlock* header,
                                   CFG& cfg,
                                   const std::unordered_map<int, Solver<ExprKey,ExprKeyHash>::State>& aeStates,
-                                  const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates) {
+                                  const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates,
+                                  const std::unordered_set<const void*>& globalVars) {
             bool changed = false;
             int tempVarCounter = 0;  // 用于生成唯一的临时变量名
             
@@ -159,8 +162,16 @@ class LoopInvariantMotion {
                     if (!toExprKey(right, exprKey)) continue;
                     
                     // 检查右值表达式的所有操作数是否在循环中都没有被重新赋值
+                    // 同时检查操作数是否是全局变量（module 层面的变量）
+                    // 全局变量可能随时被其他 process 更改，因此不是循环不变量
                     bool isRightInvariant = true;
                     for (auto* op : exprKey.operands) {
+                        // 检查是否是全局变量
+                        if (isGlobalVariable(op, globalVars)) {
+                            // 全局变量可能随时被其他 process 更改，不是循环不变量
+                            isRightInvariant = false;
+                            break;
+                        }
                         if (modifiedVars.count(op)) {
                             // 操作数在循环中被重新赋值，不是不变量
                             isRightInvariant = false;
@@ -183,13 +194,27 @@ class LoopInvariantMotion {
                         std::unordered_set<const void*> indexVars;
                         extractIndexVars(left, indexVars);
                         
-                        // 检查索引变量是否在循环中被修改
+                        // 检查索引变量是否在循环中被修改，以及是否是全局变量
                         for (auto* indexVar : indexVars) {
+                            // 检查是否是全局变量
+                            if (isGlobalVariable(indexVar, globalVars)) {
+                                // 全局变量可能随时被其他 process 更改，不能外提整个语句
+                                isLeftInvariant = false;
+                                break;
+                            }
                             if (modifiedVars.count(indexVar)) {
                                 // 索引变量在循环中被修改，不能外提整个语句
                                 isLeftInvariant = false;
                                 break;
                             }
+                        }
+                    }
+                    
+                    // 检查左值变量本身是否是全局变量
+                    if (isLeftInvariant && leftVar != nullptr) {
+                        if (isGlobalVariable(leftVar, globalVars)) {
+                            // 全局变量可能随时被其他 process 更改，不能外提整个语句
+                            isLeftInvariant = false;
                         }
                     }
                     

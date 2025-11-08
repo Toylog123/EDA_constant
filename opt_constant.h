@@ -38,11 +38,12 @@ class ConstantOptimizer {
     public:
         static bool optimize(XCProcess* proc, 
                             CFG& cfg,
-                            const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates) {
+                            const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates,
+                            const std::unordered_set<const void*>& globalVars) {
             bool changed = false;
             
             // 基于RD流图进行常量传播
-            changed = propagateOnCFG(cfg, rdStates) || changed;
+            changed = propagateOnCFG(cfg, rdStates, globalVars) || changed;
             
             // 常量折叠（在常量传播后，可能产生新的常量表达式）
             if (auto* body = proc->GetStmt()) {
@@ -57,7 +58,8 @@ class ConstantOptimizer {
         // 基于RD流图和CFG的常量传播
         // ============================================================
         static bool propagateOnCFG(CFG& cfg,
-                                   const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates) {
+                                   const std::unordered_map<int, Solver<Def,DefHash>::State>& rdStates,
+                                   const std::unordered_set<const void*>& globalVars) {
             bool changed = false;
             
             // 遍历所有基本块
@@ -77,7 +79,7 @@ class ConstantOptimizer {
                     
                     // 在语句的所有使用点进行常量传播
                     // 使用当前RD状态（即该语句入口处的到达定义）
-                    if (propagateInStmtWithRD(stmt, currentRD)) {
+                    if (propagateInStmtWithRD(stmt, currentRD, globalVars)) {
                         changed = true;
                     }
                     
@@ -93,7 +95,8 @@ class ConstantOptimizer {
         
         // 在语句中使用RD状态进行常量传播
         static bool propagateInStmtWithRD(XCStmt* stmt,
-                                          const std::unordered_set<Def, DefHash>& rdState) {
+                                          const std::unordered_set<Def, DefHash>& rdState,
+                                          const std::unordered_set<const void*>& globalVars) {
             if (!stmt) return false;
             bool changed = false;
             
@@ -102,25 +105,30 @@ class ConstantOptimizer {
                 // 如果整个右值表达式是变量引用，需要特殊处理
                 if (auto* ref = dynamic_cast<XCRefExpr*>(right)) {
                     if (auto* tgt = ref->GetTarget()) {
-                        XCLiteral* constVal = findConstantValue(tgt, rdState);
-                        if (constVal) {
-                            // 替换整个右值表达式
-                            auto* newLit = static_cast<XCExpr*>(constVal->Copy());
-                            if (auto* ba = dynamic_cast<XCBlockingAssign*>(stmt)) {
-                                ba->SetRight(newLit);
-                                changed = true;
-                            } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(stmt)) {
-                                nba->SetRight(newLit);
-                                changed = true;
-                            } else if (auto* ca = dynamic_cast<XCAssign*>(stmt)) {
-                                ca->SetRight(newLit);
-                                changed = true;
+                        // 检查是否是全局变量，全局变量不能被替换为常量
+                        if (isGlobalVariable(tgt, globalVars)) {
+                            // 全局变量可能随时被其他process改变，不能进行常量传播
+                        } else {
+                            XCLiteral* constVal = findConstantValue(tgt, rdState);
+                            if (constVal) {
+                                // 替换整个右值表达式
+                                auto* newLit = static_cast<XCExpr*>(constVal->Copy());
+                                if (auto* ba = dynamic_cast<XCBlockingAssign*>(stmt)) {
+                                    ba->SetRight(newLit);
+                                    changed = true;
+                                } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(stmt)) {
+                                    nba->SetRight(newLit);
+                                    changed = true;
+                                } else if (auto* ca = dynamic_cast<XCAssign*>(stmt)) {
+                                    ca->SetRight(newLit);
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 } else {
                     // 递归处理复杂表达式
-                    if (propagateInExprWithRD(right, rdState)) {
+                    if (propagateInExprWithRD(right, rdState, globalVars)) {
                         changed = true;
                     }
                 }
@@ -128,7 +136,7 @@ class ConstantOptimizer {
             
             // 处理左值表达式中的索引变量（如h[i]中的i）
             if (auto* left = getLeftExpr(stmt)) {
-                if (propagateInExprWithRD(left, rdState)) {
+                if (propagateInExprWithRD(left, rdState, globalVars)) {
                     changed = true;
                 }
             }
@@ -138,15 +146,20 @@ class ConstantOptimizer {
                 if (auto* cond = ifelse->GetIfExpr()) {
                     if (auto* ref = dynamic_cast<XCRefExpr*>(cond)) {
                         if (auto* tgt = ref->GetTarget()) {
-                            XCLiteral* constVal = findConstantValue(tgt, rdState);
-                            if (constVal) {
-                                auto* newLit = static_cast<XCExpr*>(constVal->Copy());
-                                ifelse->SetIfExpr(newLit);
-                                changed = true;
+                            // 检查是否是全局变量，全局变量不能被替换为常量
+                            if (isGlobalVariable(tgt, globalVars)) {
+                                // 全局变量可能随时被其他process改变，不能进行常量传播
+                            } else {
+                                XCLiteral* constVal = findConstantValue(tgt, rdState);
+                                if (constVal) {
+                                    auto* newLit = static_cast<XCExpr*>(constVal->Copy());
+                                    ifelse->SetIfExpr(newLit);
+                                    changed = true;
+                                }
                             }
                         }
                     } else {
-                        if (propagateInExprWithRD(cond, rdState)) {
+                        if (propagateInExprWithRD(cond, rdState, globalVars)) {
                             changed = true;
                         }
                     }
@@ -155,15 +168,20 @@ class ConstantOptimizer {
                 if (auto* cond = wh->GetCondition()) {
                     if (auto* ref = dynamic_cast<XCRefExpr*>(cond)) {
                         if (auto* tgt = ref->GetTarget()) {
-                            XCLiteral* constVal = findConstantValue(tgt, rdState);
-                            if (constVal) {
-                                auto* newLit = static_cast<XCExpr*>(constVal->Copy());
-                                wh->SetCondition(newLit);
-                                changed = true;
+                            // 检查是否是全局变量，全局变量不能被替换为常量
+                            if (isGlobalVariable(tgt, globalVars)) {
+                                // 全局变量可能随时被其他process改变，不能进行常量传播
+                            } else {
+                                XCLiteral* constVal = findConstantValue(tgt, rdState);
+                                if (constVal) {
+                                    auto* newLit = static_cast<XCExpr*>(constVal->Copy());
+                                    wh->SetCondition(newLit);
+                                    changed = true;
+                                }
                             }
                         }
                     } else {
-                        if (propagateInExprWithRD(cond, rdState)) {
+                        if (propagateInExprWithRD(cond, rdState, globalVars)) {
                             changed = true;
                         }
                     }
@@ -175,13 +193,19 @@ class ConstantOptimizer {
         
         // 在表达式中使用RD状态进行常量传播
         static bool propagateInExprWithRD(XCExpr* expr,
-                                          const std::unordered_set<Def, DefHash>& rdState) {
+                                          const std::unordered_set<Def, DefHash>& rdState,
+                                          const std::unordered_set<const void*>& globalVars) {
             if (!expr) return false;
             bool changed = false;
             
             // 处理变量引用：检查是否所有到达定义都是同一个常量
             if (auto* ref = dynamic_cast<XCRefExpr*>(expr)) {
                 if (auto* tgt = ref->GetTarget()) {
+                    // 检查是否是全局变量，全局变量不能被替换为常量
+                    if (isGlobalVariable(tgt, globalVars)) {
+                        // 全局变量可能随时被其他process改变，不能进行常量传播
+                        return false;
+                    }
                     XCLiteral* constVal = findConstantValue(tgt, rdState);
                     if (constVal) {
                         // 替换为常量（需要在父节点中替换）
@@ -193,41 +217,50 @@ class ConstantOptimizer {
             
             // 递归处理子表达式
             if (auto* bin = dynamic_cast<XCBinary*>(expr)) {
-                if (propagateInExprWithRD(bin->GetLeft(), rdState)) {
+                if (propagateInExprWithRD(bin->GetLeft(), rdState, globalVars)) {
                     // 替换左操作数
                     if (auto* leftRef = dynamic_cast<XCRefExpr*>(bin->GetLeft())) {
                         if (auto* tgt = leftRef->GetTarget()) {
-                            XCLiteral* constVal = findConstantValue(tgt, rdState);
-                            if (constVal) {
-                                auto* newLit = static_cast<XCExpr*>(constVal->Copy());
-                                bin->SetLeft(newLit, true);
-                                changed = true;
+                            // 检查是否是全局变量
+                            if (!isGlobalVariable(tgt, globalVars)) {
+                                XCLiteral* constVal = findConstantValue(tgt, rdState);
+                                if (constVal) {
+                                    auto* newLit = static_cast<XCExpr*>(constVal->Copy());
+                                    bin->SetLeft(newLit, true);
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
-                if (propagateInExprWithRD(bin->GetRight(), rdState)) {
+                if (propagateInExprWithRD(bin->GetRight(), rdState, globalVars)) {
                     // 替换右操作数
                     if (auto* rightRef = dynamic_cast<XCRefExpr*>(bin->GetRight())) {
                         if (auto* tgt = rightRef->GetTarget()) {
-                            XCLiteral* constVal = findConstantValue(tgt, rdState);
-                            if (constVal) {
-                                auto* newLit = static_cast<XCExpr*>(constVal->Copy());
-                                bin->SetRight(newLit, true);
-                                changed = true;
+                            // 检查是否是全局变量
+                            if (!isGlobalVariable(tgt, globalVars)) {
+                                XCLiteral* constVal = findConstantValue(tgt, rdState);
+                                if (constVal) {
+                                    auto* newLit = static_cast<XCExpr*>(constVal->Copy());
+                                    bin->SetRight(newLit, true);
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
             } else if (auto* unary = dynamic_cast<XCUnary*>(expr)) {
-                if (propagateInExprWithRD(unary->GetArg(), rdState)) {
+                if (propagateInExprWithRD(unary->GetArg(), rdState, globalVars)) {
                     if (auto* argRef = dynamic_cast<XCRefExpr*>(unary->GetArg())) {
                         if (auto* tgt = argRef->GetTarget()) {
-                            XCLiteral* constVal = findConstantValue(tgt, rdState);
-                            if (constVal) {
-                                auto* newLit = static_cast<XCExpr*>(constVal->Copy());
-                                unary->SetArg(newLit);
-                                changed = true;
+                            // 检查是否是全局变量
+                            if (!isGlobalVariable(tgt, globalVars)) {
+                                XCLiteral* constVal = findConstantValue(tgt, rdState);
+                                if (constVal) {
+                                    auto* newLit = static_cast<XCExpr*>(constVal->Copy());
+                                    unary->SetArg(newLit);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -237,21 +270,21 @@ class ConstantOptimizer {
                 const auto& indexes = indexed->GetIndexes();
                 for (XCExpr* indexExpr : indexes) {
                     if (indexExpr) {
-                        if (propagateInExprWithRD(indexExpr, rdState)) {
+                        if (propagateInExprWithRD(indexExpr, rdState, globalVars)) {
                             changed = true;
                         }
                     }
                 }
                 // 处理前缀
                 if (auto* prefix = indexed->GetPrefix()) {
-                    if (propagateInExprWithRD(prefix, rdState)) {
+                    if (propagateInExprWithRD(prefix, rdState, globalVars)) {
                         changed = true;
                     }
                 }
             } else if (auto* ternary = dynamic_cast<XCTernary*>(expr)) {
-                if (propagateInExprWithRD(ternary->GetIfExpr(), rdState)) changed = true;
-                if (propagateInExprWithRD(ternary->GetThenExpr(), rdState)) changed = true;
-                if (propagateInExprWithRD(ternary->GetElseExpr(), rdState)) changed = true;
+                if (propagateInExprWithRD(ternary->GetIfExpr(), rdState, globalVars)) changed = true;
+                if (propagateInExprWithRD(ternary->GetThenExpr(), rdState, globalVars)) changed = true;
+                if (propagateInExprWithRD(ternary->GetElseExpr(), rdState, globalVars)) changed = true;
             }
             
             return changed;

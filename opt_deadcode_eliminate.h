@@ -28,7 +28,8 @@ class DeadCodeEliminator {
     public:
         static bool eliminate(XCProcess* proc, 
                              CFG& cfg,
-                             const std::unordered_map<int, Solver<VarRef,VarHash>::State>& lvStates) {
+                             const std::unordered_map<int, Solver<VarRef,VarHash>::State>& lvStates,
+                             const std::unordered_set<const void*>& globalVars) {
             // 收集需要删除的语句
             std::vector<XCStmt*> toDelete;
             
@@ -65,7 +66,13 @@ class DeadCodeEliminator {
                             // 检查定义的变量是否活跃
                             if (auto* left = getLeftExpr(stmt)) {
                                 if (auto* defVar = pickDefinedVar(left)) {
-                                    if (liveSet.count(defVar) == 0) {
+                                    // 检查是否是全局变量（module 层面的变量）
+                                    // 全局变量可能被其他 process 使用，不能标记为不活跃
+                                    if (isGlobalVariable(defVar, globalVars)) {
+                                        // 全局变量不能删除，即使不在活跃集中
+                                        isDead = false;
+                                    } else if (liveSet.count(defVar) == 0) {
+                                        // 非全局变量且不在活跃集中，可能是死代码
                                         isDead = true;
                                     }
                                 }
@@ -89,10 +96,14 @@ class DeadCodeEliminator {
                                 liveSet.insert(vr.var);
                             }
                             
-                            // 移除定义的变量
+                            // 移除定义的变量（但保留全局变量，因为全局变量可能被其他 process 使用）
                             if (auto* left = getLeftExpr(stmt)) {
                                 if (auto* defVar = pickDefinedVar(left)) {
-                                    liveSet.erase(defVar);
+                                    // 只有非全局变量才从活跃集中移除
+                                    // 全局变量可能被其他 process 使用，应该保持活跃
+                                    if (!isGlobalVariable(defVar, globalVars)) {
+                                        liveSet.erase(defVar);
+                                    }
                                 }
                             }
                         }

@@ -132,6 +132,58 @@ public:
         cur = exit;
     }
 
+
+    // case(cond) item1: stmt1; item2: stmt2; default: stmt3; endcase
+    void VisitXCCase(XCCase* s) {
+        addStmt(s); // 把 case 语句本身添加到当前块
+        auto curHead = cur;
+        
+        // 收集所有 case 项的尾部块，用于后续连接到合并块
+        std::vector<BasicBlock*> caseTails;
+        
+        // 遍历所有 case 项
+        const auto& caseItems = s->GetCaseItems();
+        bool hasDefault = false;
+        
+        for (auto* caseItem : caseItems) {
+            if (!caseItem) continue;
+            
+            // 检查是否是 default 分支（default 分支的条件列表为空）
+            const auto& conditions = caseItem->GetConditions();
+            bool isDefault = conditions.empty();
+            
+            if (isDefault) {
+                hasDefault = true;
+            }
+            
+            // 为每个 case 项创建一个基本块，直接从 curHead 连接
+            auto caseBB = G.newBlock();
+            link(curHead, caseBB);
+            cur = caseBB;
+            
+            // 处理该 case 项的语句
+            if (auto* stmt = caseItem->GetStmt()) {
+                TraverseNode(stmt);
+            }
+            
+            // 保存该 case 项的尾部块
+            caseTails.push_back(cur);
+        }
+        
+        // 创建合并块，所有 case 项块都连接到合并块
+        auto join = G.newBlock();
+        for (auto* tail : caseTails) {
+            link(tail, join);
+        }
+        
+        // 如果没有 default 分支，curHead 也连接到合并块（表示不匹配任何 case 的情况）
+        if (!hasDefault) {
+            link(curHead, join);
+        }
+        
+        cur = join;
+    }
+
     void finish() {
         G.exit = cur;
     }
