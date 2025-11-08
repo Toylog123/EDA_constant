@@ -264,6 +264,9 @@ public:
     
     // 处理二元表达式
     void VisitXCBinary(XCBinary* bin) override {
+        // std::cout<<"ExprSimplifier: VisitXCBinary: "<<bin->GetPrettyPrintedString()<<std::endl;
+        // return;
+
         if (!bin) return;
         
         XCExpr* left = bin->GetLeft();

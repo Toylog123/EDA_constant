@@ -33,7 +33,7 @@ cd "$ROOT"
 export OPTIMIZATION_HOME="$INSTALL_PREFIX/lib"
 echo "[INFO] OPTIMIZATION_HOME set to: $OPTIMIZATION_HOME"
 
-galaxsim test_algebraic_opt.v -dump_design  -dump_json -check_design
+galaxsim case4.v -dump_design  -dump_json -check_design
 
 # ./xsim
 

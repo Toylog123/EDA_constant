@@ -1,7 +1,7 @@
 #pragma once
 #include "df_framework.h"
 #include "df_reaching_defs.h"
-#include "df_avail_exprs.h"
+// #include "df_avail_exprs.h"
 #include "df_live_vars.h"
 #include "df_cfg_build.h"
 #include "ast/node/xc_stmt.h"
@@ -20,6 +20,283 @@
 namespace df {
 using namespace frontend::xcdb;
 
+// ========== 辅助函数和结构体 ==========
+
+// 前向声明
+struct StmtOrExpr_ToHoist {
+    XCNode* hoist_aim;    // 需要外提的表达式
+    XCNode* hoist_parent; // 需要外提的表达式的父节点,如果没有父节点，则直接外提整个语句
+    BasicBlock* bb;       // 需要外提的表达式所在的基本块
+};
+
+// 检查表达式是否是循环不变量
+static bool isExprInvariant(XCExpr* expr,
+                            const std::unordered_set<const void*>& modifiedVars,
+                            const std::unordered_set<const void*>& globalVars) {
+    if (!expr) return false;
+    
+    ExprKey exprKey{};
+    if (!toExprKey(expr, exprKey)) {
+        // 无法提取表达式key，认为不是不变量
+        return false;
+    }
+    
+    // 检查表达式的所有操作数是否在循环中都没有被重新赋值
+    // 同时检查操作数是否是全局变量（module 层面的变量）
+    // 全局变量可能随时被其他 process 更改，因此不是循环不变量
+    for (auto* op : exprKey.operands) {
+        // 检查是否是全局变量
+        if (isGlobalVariable(op, globalVars)) {
+            // 全局变量可能随时被其他 process 更改，不是循环不变量
+            return false;
+        }
+        if (modifiedVars.count(op)) {
+            // 操作数在循环中被重新赋值，不是不变量
+            return false;
+        }
+    }
+    
+    return true;
+}
+
+// 检查左值是否是不变量
+static bool isLeftInvariant(XCStmt* stmt,
+                            XCExpr* left,
+                            const std::unordered_set<const void*>& modifiedVars,
+                            const std::unordered_set<const void*>& globalVars,
+                            const std::unordered_set<BasicBlock*>& loopBody) {
+    if (!left) return false;
+    
+    const void* leftVar = pickDefinedVar(left);
+    bool isInvariant = true;
+    
+    // 如果左值是数组索引表达式（如 arr[i]），需要检查索引变量是否在循环中被修改
+    if (auto* indexed = dynamic_cast<XCIndexedExpr*>(left)) {
+        // 提取索引表达式中的所有变量
+        std::unordered_set<const void*> indexVars;
+        extractIndexVars(left, indexVars);
+        
+        // 检查索引变量是否在循环中被修改，以及是否是全局变量
+        for (auto* indexVar : indexVars) {
+            // 检查是否是全局变量
+            if (isGlobalVariable(indexVar, globalVars)) {
+                // 全局变量可能随时被其他 process 更改，不能外提整个语句
+                isInvariant = false;
+                break;
+            }
+            if (modifiedVars.count(indexVar)) {
+                // 索引变量在循环中被修改，不能外提整个语句
+                isInvariant = false;
+                break;
+            }
+        }
+    }
+    
+    // 检查左值变量本身是否是全局变量
+    if (isInvariant && leftVar != nullptr) {
+        if (isGlobalVariable(leftVar, globalVars)) {
+            // 全局变量可能随时被其他 process 更改，不能外提整个语句
+            isInvariant = false;
+        }
+    }
+    
+    // 检查左值变量本身是否在循环中被其他语句修改（排除当前语句）
+    if (isInvariant && leftVar != nullptr) {
+        // 如果 modifiedVars 包含左值变量，需要检查是否有其他语句也定义了这个变量
+        if (modifiedVars.count(leftVar)) {
+            // 检查循环中是否有其他语句也定义了这个变量
+            for (auto* bb : loopBody) {
+                for (auto& sref : bb->stmts) {
+                    if (sref.stmt == stmt) continue;  // 排除当前语句
+                    XCStmt* otherStmt = nullptr;
+                    if (sref.stmt && sref.stmt->IsStmt()) {
+                        otherStmt = sref.stmt->AsStmt();
+                    }
+                    if (!otherStmt) continue;
+                    if (auto* otherLeft = getLeftExpr(otherStmt)) {
+                        if (auto* otherDefVar = pickDefinedVar(otherLeft)) {
+                            if (otherDefVar == leftVar) {
+                                // 左值变量在循环中被其他语句修改
+                                isInvariant = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!isInvariant) break;
+            }
+        }
+    }
+    
+    return isInvariant;
+}
+
+// Visitor用于遍历表达式并找到循环不变量的子表达式（不包括整个表达式）
+// 如果发现一个表达式是循环不变量，就记录它，并且不再遍历它的子表达式（避免包含关系）
+struct SubExprVisitor : public XCListener {
+    const std::unordered_set<const void*>& modifiedVars;
+    const std::unordered_set<const void*>& globalVars;
+    std::vector<StmtOrExpr_ToHoist>& toHoist;
+    XCNode* currentParent;
+    BasicBlock* currentBB;
+    
+    SubExprVisitor(const std::unordered_set<const void*>& mv,
+                 const std::unordered_set<const void*>& gv,
+                 std::vector<StmtOrExpr_ToHoist>& th,
+                 BasicBlock* bb)
+        : modifiedVars(mv), globalVars(gv), toHoist(th), currentParent(nullptr), currentBB(bb) {}
+    void VisitXCBinary(XCBinary* expr) override {
+        // 先检查当前表达式是否是循环不变量
+        ExprKey exprKey{};
+        if (!toExprKey(expr, exprKey)) {
+            // 无法提取表达式key，继续遍历子表达式
+            XCNode* savedParent = currentParent;
+            currentParent = expr;
+            TraverseXCBinary(expr);
+            currentParent = savedParent;
+            return;
+        }
+        
+        // 检查表达式的所有操作数是否在循环中都没有被重新赋值
+        bool isInvariant = true;
+        for (auto* op : exprKey.operands) {
+            // 检查是否是全局变量
+            if (isGlobalVariable(op, globalVars)) {
+                // 全局变量可能随时被其他 process 更改，不是循环不变量
+                isInvariant = false;
+                break;
+            }
+            if (modifiedVars.count(op)) {
+                // 操作数在循环中被重新赋值，不是不变量
+                isInvariant = false;
+                break;
+            }
+        }
+        
+        if (isInvariant) {
+            // 当前表达式是循环不变量，记录需要外提
+            // 注意：只外提非叶子节点（有子表达式的表达式）
+            // 叶子节点（如变量引用、常量）不需要外提
+            if (dynamic_cast<XCBinary*>(expr) || 
+                dynamic_cast<XCUnary*>(expr) || 
+                dynamic_cast<XCTernary*>(expr) ||
+                dynamic_cast<XCConcat*>(expr)) {
+                toHoist.push_back({expr, currentParent, currentBB});
+            }
+            // 如果是循环不变量，不需要继续遍历子表达式（避免包含关系）
+            // 父节点是循环不变量，优先外提父节点
+            return;
+        } else {
+            // 当前表达式不是不变量，继续遍历子表达式
+            XCNode* savedParent = currentParent;
+            currentParent = expr;
+            TraverseXCBinary(expr);
+            currentParent = savedParent;
+        }
+    }
+
+    void VisitXCUnary(XCUnary* expr) override {
+        // 先检查当前表达式是否是循环不变量
+        ExprKey exprKey{};
+        if (!toExprKey(expr, exprKey)) {
+            // 无法提取表达式key，继续遍历子表达式
+            XCNode* savedParent = currentParent;
+            currentParent = expr;
+            TraverseXCUnary(expr);
+            currentParent = savedParent;
+            return;
+        }
+        
+        // 检查表达式的所有操作数是否在循环中都没有被重新赋值
+        bool isInvariant = true;
+        for (auto* op : exprKey.operands) {
+            // 检查是否是全局变量
+            if (isGlobalVariable(op, globalVars)) {
+                // 全局变量可能随时被其他 process 更改，不是循环不变量
+                isInvariant = false;
+                break;
+            }
+            if (modifiedVars.count(op)) {
+                // 操作数在循环中被重新赋值，不是不变量
+                isInvariant = false;
+                break;
+            }
+        }
+        
+        if (isInvariant) {
+            // 当前表达式是循环不变量，记录需要外提
+            // 注意：只外提非叶子节点（有子表达式的表达式）
+            // 叶子节点（如变量引用、常量）不需要外提
+            if (dynamic_cast<XCBinary*>(expr) || 
+                dynamic_cast<XCUnary*>(expr) || 
+                dynamic_cast<XCTernary*>(expr) ||
+                dynamic_cast<XCConcat*>(expr)) {
+                toHoist.push_back({expr, currentParent, currentBB});
+            }
+            // 如果是循环不变量，不需要继续遍历子表达式（避免包含关系）
+            // 父节点是循环不变量，优先外提父节点
+            return;
+        } else {
+            // 当前表达式不是不变量，继续遍历子表达式
+            XCNode* savedParent = currentParent;
+            currentParent = expr;
+            TraverseXCUnary(expr);
+            currentParent = savedParent;
+        }
+    }
+
+    void VisitXCTernary(XCTernary* expr) override {
+        // 先检查当前表达式是否是循环不变量
+        ExprKey exprKey{};
+        if (!toExprKey(expr, exprKey)) {
+            // 无法提取表达式key，继续遍历子表达式
+            XCNode* savedParent = currentParent;
+            currentParent = expr;
+            TraverseXCTernary(expr);
+            currentParent = savedParent;
+            return;
+        }
+        
+        // 检查表达式的所有操作数是否在循环中都没有被重新赋值
+        bool isInvariant = true;
+        for (auto* op : exprKey.operands) {
+            // 检查是否是全局变量
+            if (isGlobalVariable(op, globalVars)) {
+                // 全局变量可能随时被其他 process 更改，不是循环不变量
+                isInvariant = false;
+                break;
+            }
+            if (modifiedVars.count(op)) {
+                // 操作数在循环中被重新赋值，不是不变量
+                isInvariant = false;
+                break;
+            }
+        }
+        
+        if (isInvariant) {
+            // 当前表达式是循环不变量，记录需要外提
+            // 注意：只外提非叶子节点（有子表达式的表达式）
+            // 叶子节点（如变量引用、常量）不需要外提
+            if (dynamic_cast<XCBinary*>(expr) || 
+                dynamic_cast<XCUnary*>(expr) || 
+                dynamic_cast<XCTernary*>(expr) ||
+                dynamic_cast<XCConcat*>(expr)) {
+                toHoist.push_back({expr, currentParent, currentBB});
+            }
+            // 如果是循环不变量，不需要继续遍历子表达式（避免包含关系）
+            // 父节点是循环不变量，优先外提父节点
+            return;
+        } else {
+            // 当前表达式不是不变量，继续遍历子表达式
+            XCNode* savedParent = currentParent;
+            currentParent = expr;
+            TraverseXCTernary(expr);
+            currentParent = savedParent;
+        }
+    }
+
+    
+};
 
 // ========== 4. 循环不变代码外提（基于可用表达式和到达定义分析）==========
 // 核心思路：不依赖 IN(header) 作为唯一条件，通过检查：
@@ -132,13 +409,7 @@ class LoopInvariantMotion {
             }
             
             // 3. 先处理特殊情况：整个表达式可以外提（左值和右值操作数在循环中都没有被修改）
-            struct StmtToHoist {
-                XCStmt* stmt;
-                BasicBlock* bb;
-                bool hoistWholeStmt;  // true: 外提整个语句, false: 只外提右值表达式
-            };
-            std::vector<StmtToHoist> toHoistWhole;  // 可以外提整个语句的
-            std::vector<StmtToHoist> toHoistExpr;   // 只能外提右值表达式的
+            std::vector<StmtOrExpr_ToHoist> wait_to_hoist_vec;
             
             // 遍历循环体（包含header）中的所有基本块
             for (auto* bb : loopBody) {
@@ -156,108 +427,38 @@ class LoopInvariantMotion {
                     
                     XCExpr* left = getLeftExpr(stmt);
                     if (!left) continue;
+                    // std::cout<<"SubExprVisitor: stmt: "<<stmt->GetPrettyPrintedString()<<std::endl;
+                    // 第一步：先判断整个语句是否可以外提
+                    // 检查右值表达式是否是循环不变量
+                    bool isRightInvariant = isExprInvariant(right, modifiedVars, globalVars);
                     
-                    // 提取右值表达式，检查其操作数是否在循环中被重新赋值
-                    ExprKey exprKey{};
-                    if (!toExprKey(right, exprKey)) continue;
-                    
-                    // 检查右值表达式的所有操作数是否在循环中都没有被重新赋值
-                    // 同时检查操作数是否是全局变量（module 层面的变量）
-                    // 全局变量可能随时被其他 process 更改，因此不是循环不变量
-                    bool isRightInvariant = true;
-                    for (auto* op : exprKey.operands) {
-                        // 检查是否是全局变量
-                        if (isGlobalVariable(op, globalVars)) {
-                            // 全局变量可能随时被其他 process 更改，不是循环不变量
-                            isRightInvariant = false;
-                            break;
-                        }
-                        if (modifiedVars.count(op)) {
-                            // 操作数在循环中被重新赋值，不是不变量
-                            isRightInvariant = false;
-                            break;
-                        }
-                    }
-                    
-                    if (!isRightInvariant) {
-                        // 右值表达式不是不变量，跳过
-                        continue;
-                    }
-                    
-                    // 检查左值变量是否在循环中被修改（排除当前语句本身）
-                    const void* leftVar = pickDefinedVar(left);
-                    bool isLeftInvariant = true;
-                    
-                    // 如果左值是数组索引表达式（如 arr[i]），需要检查索引变量是否在循环中被修改
-                    if (auto* indexed = dynamic_cast<XCIndexedExpr*>(left)) {
-                        // 提取索引表达式中的所有变量
-                        std::unordered_set<const void*> indexVars;
-                        extractIndexVars(left, indexVars);
+                    if (isRightInvariant) {
+                        // 右值表达式是循环不变量，检查左值是否也是不变量
+                        bool isLeftInv = isLeftInvariant(stmt, left, modifiedVars, globalVars, loopBody);
                         
-                        // 检查索引变量是否在循环中被修改，以及是否是全局变量
-                        for (auto* indexVar : indexVars) {
-                            // 检查是否是全局变量
-                            if (isGlobalVariable(indexVar, globalVars)) {
-                                // 全局变量可能随时被其他 process 更改，不能外提整个语句
-                                isLeftInvariant = false;
-                                break;
-                            }
-                            if (modifiedVars.count(indexVar)) {
-                                // 索引变量在循环中被修改，不能外提整个语句
-                                isLeftInvariant = false;
-                                break;
-                            }
+                        if (isLeftInv) {
+                            // 整个语句可以外提：左值和右值操作数都没有被修改
+                            wait_to_hoist_vec.push_back({stmt, nullptr, bb});
+                            // 已经外提整个语句，不需要再检查子表达式
+                            continue;
+                        } else {
+                            // 只能外提右值表达式：右值是不变量，但左值在循环中被修改
+                            wait_to_hoist_vec.push_back({right, stmt, bb});
+                            // 已经外提整个右值表达式，不需要再检查子表达式
+                            continue;
                         }
                     }
                     
-                    // 检查左值变量本身是否是全局变量
-                    if (isLeftInvariant && leftVar != nullptr) {
-                        if (isGlobalVariable(leftVar, globalVars)) {
-                            // 全局变量可能随时被其他 process 更改，不能外提整个语句
-                            isLeftInvariant = false;
-                        }
-                    }
-                    
-                    // 检查左值变量本身是否在循环中被其他语句修改（排除当前语句）
-                    if (isLeftInvariant && leftVar != nullptr) {
-                        // 如果 modifiedVars 包含左值变量，需要检查是否有其他语句也定义了这个变量
-                        if (modifiedVars.count(leftVar)) {
-                            // 检查循环中是否有其他语句也定义了这个变量
-                            for (auto* bb : loopBody) {
-                                for (auto& sref : bb->stmts) {
-                                    if (sref.stmt == stmt) continue;  // 排除当前语句
-                                    XCStmt* otherStmt = nullptr;
-                                    if (sref.stmt && sref.stmt->IsStmt()) {
-                                        otherStmt = sref.stmt->AsStmt();
-                                    }
-                                    if (!otherStmt) continue;
-                                    if (auto* otherLeft = getLeftExpr(otherStmt)) {
-                                        if (auto* otherDefVar = pickDefinedVar(otherLeft)) {
-                                            if (otherDefVar == leftVar) {
-                                                // 左值变量在循环中被其他语句修改
-                                                isLeftInvariant = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if (!isLeftInvariant) break;
-                            }
-                        }
-                    }
-                    
-                    if (isLeftInvariant) {
-                        // 特殊情况：左值和右值操作数都没有被修改，可以外提整个语句
-                        toHoistWhole.push_back({stmt, bb, true});
-                    } else {
-                        // 普通情况：右值表达式是不变量，但左值在循环中被修改，只能外提右值表达式
-                        toHoistExpr.push_back({stmt, bb, false});
-                    }
+                    // 第二步：整个语句不能外提，遍历右值表达式的子表达式
+                    // 找到循环不变量的子表达式（不包括整个右值表达式，因为已经检查过了）
+                    SubExprVisitor visitor(modifiedVars, globalVars, wait_to_hoist_vec, bb);
+                    visitor.currentParent = stmt;  // 设置初始父节点为语句（整个右值表达式的父节点是语句）
+                    right->Accept(visitor);
                 }
             }
             
-            // 4. 先外提整个语句（特殊情况）
-            if (!toHoistWhole.empty()) {
+            // 4. 处理wait_to_hoist_vec中的所有待外提项
+            if (!wait_to_hoist_vec.empty()) {
                 // 找到header中的第一句话，并在这句话前插入
                 XCStmt* insertBeforeStmt = nullptr;
                 XCBlock* blockScope = nullptr;
@@ -271,11 +472,25 @@ class LoopInvariantMotion {
                     }
                 }
                 
-                if (blockScope && insertBeforeStmt) {
-                    // 外提整个语句
-                    for (auto& stmtInfo : toHoistWhole) {
-                        XCStmt* stmt = stmtInfo.stmt;
-                        if (!stmt) continue;
+                if (!blockScope || !insertBeforeStmt) {
+                    // 如果无法找到 BlockScope 或插入位置，跳过外提
+                    return false;
+                }
+                
+                xcu::sourcel::SourceL varDeclLoc = insertBeforeStmt->GetLoc();
+                
+                // 遍历所有待外提项
+                for (auto& hoistInfo : wait_to_hoist_vec) {
+                    XCNode* hoistAim = hoistInfo.hoist_aim;
+                    if (!hoistAim) continue;
+                    
+                    // 判断是外提整个语句还是外提表达式
+                    if (auto* stmt = dynamic_cast<XCStmt*>(hoistAim)) {
+                        // 外提整个语句（hoist_parent应该为nullptr）
+                        if (hoistInfo.hoist_parent != nullptr) {
+                            // 这种情况不应该出现，但为了健壮性还是处理一下
+                            continue;
+                        }
                         
                         // 复制整个语句
                         XCStmt* newStmt = static_cast<XCStmt*>(stmt->Copy(false, false));
@@ -318,7 +533,6 @@ class LoopInvariantMotion {
                         }
                         
                         // 从循环体中删除原语句（从AST中删除）
-                        // 找到语句所在的AST容器并删除
                         XCScope* stmtScope = stmt->GetUpperScope();
                         XCBeginEnd* stmtBeginEnd = nullptr;
                         
@@ -343,148 +557,142 @@ class LoopInvariantMotion {
                         }
                         
                         // 同时从CFG的基本块中删除
-                        for (auto it = stmtInfo.bb->stmts.begin(); it != stmtInfo.bb->stmts.end(); ++it) {
+                        for (auto it = hoistInfo.bb->stmts.begin(); it != hoistInfo.bb->stmts.end(); ++it) {
                             if (it->stmt == stmt) {
-                                stmtInfo.bb->stmts.erase(it);
+                                hoistInfo.bb->stmts.erase(it);
                                 break;
                             }
                         }
                         
                         changed = true;
-                    }
-                }
-            }
-            
-            // 5. 再处理普通情况：只外提右值表达式（创建临时变量）
-            std::vector<StmtToHoist> toHoist = std::move(toHoistExpr);        
-            
-            if (!toHoist.empty()) {
-                // 找到header中的第一句话，并在这句话前插入
-                XCStmt* insertBeforeStmt = nullptr;
-                XCBlock* blockScope = nullptr;
-                
-                // 从header获取第一条语句
-                if (!header->stmts.empty()) {
-                    auto& firstStmtRef = header->stmts.front();
-                    if (firstStmtRef.stmt && firstStmtRef.stmt->IsStmt()) {
-                        insertBeforeStmt = firstStmtRef.stmt->AsStmt();
-                        blockScope = findHeaderBlockScope(insertBeforeStmt);
-                    }
-                }
-                
-                if (!blockScope || !insertBeforeStmt) {
-                    // 如果无法找到 BlockScope 或插入位置，跳过外提
-                    return false;
-                }
-                
-                xcu::sourcel::SourceL varDeclLoc = insertBeforeStmt->GetLoc();
-                
-                // 遍历要外提的语句
-                for (auto& stmtInfo : toHoist) {
-                    XCStmt* stmt = stmtInfo.stmt;
-                    if (!stmt) continue;
-                    
-                    XCExpr* left = getLeftExpr(stmt);
-                    XCExpr* right = getRightExpr(stmt);
-                    if (!left || !right) continue;
+                    } else if (auto* expr = dynamic_cast<XCExpr*>(hoistAim)) {
+                        // 外提表达式（创建临时变量）
+                        // hoist_parent应该不为nullptr（表达式的父节点）
+                        if (!hoistInfo.hoist_parent) {
+                            // 这种情况不应该出现，但为了健壮性还是处理一下
+                            continue;
+                        }
                         
-                    // 获取原语句的位置信息（用于创建新语句）
-                    xcu::sourcel::SourceL stmtLoc = stmt->GetLoc();
-                    
-                    // 确定临时变量的类型（根据左值表达式）
-                    auto* tempVarType = determineTempVarType(left);
-                    if (!tempVarType) {
-                        // 无法确定类型，跳过
-                        continue;
-                    }
-                    
-                    // 创建临时变量（在 blockScope 中）
-                    std::string tempVarName = "_temp_" + genRandomTempVarName() + "_" + std::to_string(tempVarCounter++);
-                    XCVar* tempVar = blockScope->MakeVar(tempVarType, STRING::StrID(tempVarName), varDeclLoc, 0);
-                    if (!tempVar) {
-                        // 如果无法创建变量，跳过
-                        continue;
-                    }
-                    
-                    // 创建对临时变量的引用表达式
-                    XCRefExpr* tempVarRef = MakeRefExpr(tempVar, stmtLoc);
-                    if (!tempVarRef) {
-                        continue;
-                    }
-                    
-                    // 创建新语句：temp = expr（提前计算）
-                    XCExpr* rightCopy = static_cast<XCExpr*>(right->Copy(false, false));
-                    if (!rightCopy) {
-                        continue;
-                    }
-                    
-                    // 根据原语句类型创建新语句
-                    XCStmt* newStmt = nullptr;
-                    if (auto* ba = dynamic_cast<XCBlockingAssign*>(stmt)) {
-                        token_type opType = ba->GetOpType();
-                        newStmt = MakeBlockingAssign(tempVarRef, nullptr, rightCopy, opType, varDeclLoc);
-                    } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(stmt)) {
-                        newStmt = MakeNonBlockingAssign(tempVarRef, nullptr, rightCopy, varDeclLoc);
-                    } else if (auto* ca = dynamic_cast<XCAssign*>(stmt)) {
-                        newStmt = MakeAssign(tempVarRef, rightCopy, varDeclLoc);
-                    }
-                    
-                    if (!newStmt) {
-                        continue;
-                    }
-                    
-                    // 将新语句添加到 AST 中：在 insertBeforeStmt 前插入
-                    XCScope* parentScope = insertBeforeStmt->GetUpperScope();
-                    XCBeginEnd* beginEndBlock = nullptr;
-                    
-                    // 查找包含该语句的 XCBeginEnd 块
-                    if (auto* be = dynamic_cast<XCBeginEnd*>(parentScope)) {
-                        beginEndBlock = be;
-                    } else if (auto* block = dynamic_cast<XCBlock*>(parentScope)) {
-                        beginEndBlock = dynamic_cast<XCBeginEnd*>(block->GetStmt());
-                    }
-                    
-                    if (beginEndBlock) {
-                        // 获取 XCBeginEnd 中的语句列表
-                        const auto& stmts = beginEndBlock->GetStmts();
+                        // 获取表达式的位置信息
+                        xcu::sourcel::SourceL exprLoc = expr->GetLoc();
                         
-                        // 找到 insertBeforeStmt 在列表中的位置
-                        auto it = stmts.begin();
-                        auto end = stmts.end();
-                        
-                        for (; it != end; ++it) {
-                            if (*it == insertBeforeStmt) {
-                                // 找到位置，在其前插入
-                                beginEndBlock->InsertStmt(it, newStmt);
-                                break;
+                        // 确定临时变量的类型（根据要外提的表达式）
+                        XCType* tempVarType = nullptr;
+                        auto typeInfo = expr->GetExprTypeInfo(nullptr);
+                        if (typeInfo) {
+                            // GetExprTypeInfo 返回 XCSharedPtr，需要复制类型
+                            XCType* type = typeInfo.get();
+                            if (type) {
+                                // 复制类型（根据类型的具体类型进行复制）
+                                if (auto* unpackedArrayType = dynamic_cast<XCUnpackedArrayType*>(type)) {
+                                    tempVarType = unpackedArrayType->Copy(false, false);
+                                } else if (auto* packedArrayType = dynamic_cast<XCPackedArrayType*>(type)) {
+                                    tempVarType = packedArrayType->Copy(false, false);
+                                } else if (auto* builtInType = dynamic_cast<XCBuiltInType*>(type)) {
+                                    tempVarType = builtInType->Copy(false, false);
+                                } else {
+                                    // 对于其他类型，尝试复制
+                                    tempVarType = type->Copy(false, false);
+                                }
                             }
                         }
-                        
-                        // 如果没找到，使用 AddStmt 添加到末尾
-                        if (it == end) {
-                            beginEndBlock->AddStmt(newStmt);
+                        if (!tempVarType) {
+                            // 无法确定类型，跳过
+                            continue;
                         }
-                    } else {
-                        // 如果找不到 XCBeginEnd，作为备选方案直接添加到 CFG
-                        header->stmts.insert(header->stmts.begin(), {newStmt});
+                        
+                        // 创建临时变量（在 blockScope 中）
+                        std::string tempVarName = "_temp_" + genRandomTempVarName() + "_" + std::to_string(tempVarCounter++);
+                        XCVar* tempVar = blockScope->MakeVar(tempVarType, STRING::StrID(tempVarName), varDeclLoc, 0);
+                        if (!tempVar) {
+                            // 如果无法创建变量，跳过
+                            continue;
+                        }
+                        
+                        // 创建对临时变量的引用表达式
+                        XCRefExpr* tempVarRef = MakeRefExpr(tempVar, exprLoc);
+                        if (!tempVarRef) {
+                            continue;
+                        }
+                        
+                        // 创建新语句：temp = expr（提前计算）
+                        XCExpr* exprCopy = static_cast<XCExpr*>(expr->Copy(false, false));
+                        if (!exprCopy) {
+                            continue;
+                        }
+                        
+                        // 根据原语句类型创建新语句（使用阻塞赋值）
+                        XCStmt* newStmt = MakeBlockingAssign(tempVarRef, nullptr, exprCopy, kTK_EQUAL, varDeclLoc);
+                        if (!newStmt) {
+                            continue;
+                        }
+                        
+                        // 将新语句添加到 AST 中：在 insertBeforeStmt 前插入
+                        XCScope* parentScope = insertBeforeStmt->GetUpperScope();
+                        XCBeginEnd* beginEndBlock = nullptr;
+                        
+                        // 查找包含该语句的 XCBeginEnd 块
+                        if (auto* be = dynamic_cast<XCBeginEnd*>(parentScope)) {
+                            beginEndBlock = be;
+                        } else if (auto* block = dynamic_cast<XCBlock*>(parentScope)) {
+                            beginEndBlock = dynamic_cast<XCBeginEnd*>(block->GetStmt());
+                        }
+                        
+                        if (beginEndBlock) {
+                            // 获取 XCBeginEnd 中的语句列表
+                            const auto& stmts = beginEndBlock->GetStmts();
+                            
+                            // 找到 insertBeforeStmt 在列表中的位置
+                            auto it = stmts.begin();
+                            auto end = stmts.end();
+                            
+                            for (; it != end; ++it) {
+                                if (*it == insertBeforeStmt) {
+                                    // 找到位置，在其前插入
+                                    beginEndBlock->InsertStmt(it, newStmt);
+                                    break;
+                                }
+                            }
+                            
+                            // 如果没找到，使用 AddStmt 添加到末尾
+                            if (it == end) {
+                                beginEndBlock->AddStmt(newStmt);
+                            }
+                        } else {
+                            // 如果找不到 XCBeginEnd，作为备选方案直接添加到 CFG
+                            header->stmts.insert(header->stmts.begin(), {newStmt});
+                        }
+                        
+                        // 在原表达式中，将expr替换为临时变量引用
+                        XCRefExpr* tempVarRefForReplace = MakeRefExpr(tempVar, exprLoc);
+                        if (!tempVarRefForReplace) {
+                            continue;
+                        }
+                        
+                        // 根据hoist_parent的类型进行替换
+                        bool replaced = false;
+                        if (auto* parentStmt = dynamic_cast<XCStmt*>(hoistInfo.hoist_parent)) {
+                            // 如果父节点是语句，说明是整个右值表达式
+                            // 根据原语句类型替换右值表达式
+                            if (auto* ba = dynamic_cast<XCBlockingAssign*>(parentStmt)) {
+                                ba->SetRight(tempVarRefForReplace, false);
+                                replaced = true;
+                            } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(parentStmt)) {
+                                nba->SetRight(tempVarRefForReplace, false);
+                                replaced = true;
+                            } else if (auto* ca = dynamic_cast<XCAssign*>(parentStmt)) {
+                                ca->SetRight(tempVarRefForReplace, false);
+                                replaced = true;
+                            }
+                        } else if (auto* parentExpr = dynamic_cast<XCExpr*>(hoistInfo.hoist_parent)) {
+                            // 如果父节点是表达式，在父节点中替换子表达式
+                            replaced = parentExpr->ReplaceExpr(expr, tempVarRefForReplace, false);
+                        }
+                        
+                        if (replaced) {
+                            changed = true;
+                        }
                     }
-                    
-                    // 在循环体中，将原语句的右值替换为临时变量引用
-                    XCRefExpr* tempVarRefForRight = MakeRefExpr(tempVar, stmtLoc);
-                    if (!tempVarRefForRight) {
-                        continue;
-                    }
-                    
-                    // 直接替换原语句的右值表达式
-                    if (auto* ba = dynamic_cast<XCBlockingAssign*>(stmt)) {
-                        ba->SetRight(tempVarRefForRight, false);
-                    } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(stmt)) {
-                        nba->SetRight(tempVarRefForRight, false);
-                    } else if (auto* ca = dynamic_cast<XCAssign*>(stmt)) {
-                        ca->SetRight(tempVarRefForRight, false);
-                    }
-                    
-                    changed = true;
                 }
             }
                 
@@ -872,4 +1080,4 @@ class LoopInvariantMotion {
     };
 
 
-}
+}//namespace df

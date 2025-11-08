@@ -9,7 +9,240 @@
 #include <unordered_set>
 
 using namespace frontend::xcdb;
-using namespace df;
+namespace df{
+
+std::string getVarScopeInfo(const void* var);
+
+
+// 一个表达式由“运算类型 + 操作数等价类”判等（忽略交换律顺序等可以加归一化）
+// 这里用指针集合作为简化标识
+struct ExprKey {
+    const XCNode* shape;                // 操作符/结点形状指针（如 XCBinary 的 class id + oper）
+    std::vector<const void*> operands;  // 叶子变量目标
+    bool operator==(const ExprKey& o) const {
+        if (shape!=o.shape || operands.size()!=o.operands.size()) return false;
+        for (size_t i=0;i<operands.size();++i) if (operands[i]!=o.operands[i]) return false;
+        return true;
+    }
+
+    void dump(std::ostream& os) const {
+        os << "AE:(" << shape->GetPrettyPrintedString() << ")";
+        if (!operands.empty()) {
+            os << " [operands: ";
+            for (size_t i = 0; i < operands.size(); ++i) {
+                if (i > 0) os << ", ";
+                const void* op = operands[i];
+                const XCNode* node = static_cast<const XCNode*>(op);
+                if (node) {
+                    // 获取变量名称和作用域信息
+                    std::string scopeInfo = getVarScopeInfo(op);
+                    
+                    // 尝试转换为具体类型并打印
+                    if (const XCVar* var_t = dynamic_cast<const XCVar*>(node)) {
+                        os << var_t->GetPrettyPrintedString();
+                    } else if (const XCBaseSig* base_sig = dynamic_cast<const XCBaseSig*>(node)) {
+                        os << base_sig->GetPrettyPrintedString();
+                    } else {
+                        os << node->GetPrettyPrintedString();
+                    }
+                    
+                    // 添加作用域信息
+                    if (!scopeInfo.empty()) {
+                        os << " [scope: " << scopeInfo << "]";
+                    }
+                } else {
+                    os << "@" << op;
+                }
+            }
+            os << "]";
+        }
+    }
+};
+
+struct ExprKeyHash {
+    size_t operator()(const ExprKey& k) const {
+        size_t h = std::hash<const void*>()(k.shape);
+        for (auto*p: k.operands) h ^= (std::hash<const void*>()(p)<<1);
+        return h;
+    }
+};
+
+
+// 递归收集表达式中的操作数（变量引用）
+inline void collectOperandsRecursive(XCExpr* e, std::vector<const void*>& operands) {
+    if (!e) return;
+    
+    if (auto *ref = dynamic_cast<XCRefExpr*>(e)) {
+        // 直接变量引用
+        if (auto* tgt = ref->GetTarget()) {
+            operands.push_back(tgt);
+        }
+    } else if (auto *concat = dynamic_cast<XCConcat*>(e)) {
+        // 嵌套的 XCConcat：递归处理每个元素
+        for (auto *elem : concat->GetElements()) {
+            collectOperandsRecursive(elem, operands);
+        }
+    } else if (auto *b = dynamic_cast<XCBinary*>(e)) {
+        // 二元表达式：递归处理左右操作数
+        collectOperandsRecursive(b->GetLeft(), operands);
+        collectOperandsRecursive(b->GetRight(), operands);
+    } else if (auto *unary = dynamic_cast<XCUnary*>(e)) {
+        // 一元表达式：递归处理操作数
+        collectOperandsRecursive(unary->GetArg(), operands);
+    } else if (auto *ternary = dynamic_cast<XCTernary*>(e)) {
+        // 三元表达式：递归处理所有分支
+        collectOperandsRecursive(ternary->GetIfExpr(), operands);
+        collectOperandsRecursive(ternary->GetThenExpr(), operands);
+        collectOperandsRecursive(ternary->GetElseExpr(), operands);
+    } else if (auto *indexed = dynamic_cast<XCIndexedExpr*>(e)) {
+        // 数组索引表达式：如 a[i]，需要同时收集数组名 a 和索引表达式 i
+        // 1. 处理前缀（数组名 a）
+        if (auto* prefix = indexed->GetPrefix()) {
+            collectOperandsRecursive(prefix, operands);
+        }
+        // 2. 递归处理所有索引表达式（如 i）
+        const auto& indexes = indexed->GetIndexes();
+        for (XCExpr* indexExpr : indexes) {
+            if (indexExpr) {
+                collectOperandsRecursive(indexExpr, operands);
+            }
+        }
+    } 
+    // 对于其他类型的表达式，暂时跳过（可以后续扩展）
+}
+
+// 将表达式转换为 ExprKey，用于可用表达式分析
+// 支持：二元表达式（+、-、*、/等）、连接表达式（{a,b,c}）、一元表达式（!、~等）、三元表达式（a?b:c）
+// 返回值：true 表示成功识别并转换，false 表示不支持的表达式类型
+inline bool toExprKey(XCExpr* e, ExprKey& out) {
+    if (!e) return false;
+    
+    // 二元表达式：如 a+b, a*b, (a+b)*c 等
+    if (auto *b = dynamic_cast<XCBinary*>(e)) {
+        out.shape = b; // 简化：直接以节点地址作"形状"；更稳妥可用 (GetClassId, oper)
+        // 递归收集所有操作数（包括嵌套的表达式，如 (a+b)+c）
+        collectOperandsRecursive(b, out.operands);
+        return true;
+    } 
+    // 连接表达式：如 {a, b, c}, {a, {b, c}} 等（支持嵌套）
+    else if (auto *concat = dynamic_cast<XCConcat*>(e)) {
+        out.shape = concat;
+        // 递归收集所有操作数（包括嵌套的 XCConcat）
+        collectOperandsRecursive(concat, out.operands);
+        return true;
+    } 
+    // 一元表达式：如 !a, ~b, -c 等
+    else if (auto *unary = dynamic_cast<XCUnary*>(e)) {
+        out.shape = unary;
+        // 递归收集所有操作数（包括嵌套的表达式）
+        collectOperandsRecursive(unary, out.operands);
+        return true;
+    } 
+    // 三元表达式：如 a ? b : c
+    else if (auto *ternary = dynamic_cast<XCTernary*>(e)) {
+        out.shape = ternary;
+        // 递归收集所有操作数（包括嵌套的表达式）
+        collectOperandsRecursive(ternary, out.operands);
+        return true;
+    }
+
+    // 不支持的表达式类型
+    return false;
+}
+
+
+
+// 辅助函数：获取作用域路径字符串（用于调试输出）
+inline std::string getScopePath(const XCScope* scope) {
+    if (!scope) return "<no-scope>";
+    
+    std::vector<std::string> path;
+    const XCScope* current = scope;
+    int depth = 0;
+    const int MAX_DEPTH = 5;  // 限制最大深度，避免输出过长
+    
+    // 从当前作用域向上遍历到根作用域
+    while (current && depth < MAX_DEPTH) {
+        std::string scopeName;
+        
+        // 优先尝试使用 GetName() 获取 Block 的名字
+        const STRING::StrID& name = current->GetName();
+        // 检查名字是否有效（通过比较或转换为字符串）
+        STRING::StrID emptyId;  // 默认构造的空 StrID
+        if (name != emptyId) {
+            // 使用 PrintVerilogIdentifier 将 StrID 转换为字符串
+            // XCString 是 std::string 的别名，可以直接使用
+            const XCString& nameStr = XCNode::PrintVerilogIdentifier(name);
+            if (!nameStr.empty()) {
+                scopeName = nameStr;
+            }
+        }
+        
+        // 如果 GetName() 没有返回有效名字，尝试使用 GetVerilogIdentifier()
+        if (scopeName.empty()) {
+            STRING::StrID verilogId = current->GetVerilogIdentifier();
+            if (verilogId != emptyId) {
+                const XCString& idStr = XCNode::PrintVerilogIdentifier(verilogId);
+                if (!idStr.empty()) {
+                    scopeName = idStr;
+                }
+            }
+        }
+        
+        // 如果仍然没有名字，使用类名作为后备
+        if (scopeName.empty()) {
+            const char* className = current->GetXCClassName();
+            if (className) {
+                scopeName = std::string(className);
+            } else {
+                scopeName = "<unknown>";
+            }
+        }
+        
+        path.push_back(scopeName);
+        current = current->GetUpperScope();
+        depth++;
+    }
+    
+    if (path.empty()) return "<global>";
+    
+    // 从根到当前作用域的顺序反转
+    std::reverse(path.begin(), path.end());
+    
+    std::string result;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (i > 0) result += "::";
+        result += path[i];
+    }
+    
+    if (depth >= MAX_DEPTH && current) {
+        result += "::...";
+    }
+    
+    return result;
+}
+
+// 辅助函数：获取变量的作用域信息
+inline std::string getVarScopeInfo(const void* var) {
+    const XCNode* node = static_cast<const XCNode*>(var);
+    if (!node) return "";
+    
+    const XCBaseSig* base_sig = dynamic_cast<const XCBaseSig*>(node);
+    if (base_sig) {
+        XCScope* scope = base_sig->GetUpperScope();
+        if (scope) {
+            return getScopePath(scope);
+        }
+    }
+    
+    // 尝试从 XCNode 获取作用域
+    XCScope* scope = node->GetUpperScope();
+    if (scope) {
+        return getScopePath(scope);
+    }
+    
+    return "";
+}
 
 
 
@@ -519,3 +752,4 @@ inline void collectDefinedVars(XCNode* node, std::unordered_set<const void*>& va
     // 表达式节点不定义变量，只引用变量，所以不需要处理
 }
 
+}//namespace df
