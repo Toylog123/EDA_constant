@@ -9,7 +9,6 @@
 #include <unordered_set>
 #include <cstdlib>
 #include <ctime>
-#include <random>
 #include <vector>
 #include <cctype>
 
@@ -60,14 +59,6 @@ inline void collectVarRefsInStmt(XCStmt* stmt, std::unordered_set<const void*>& 
     stmt->Accept(collector);
 }
 
-// 生成随机变量名
-inline std::string generateRandomVarName() {
-    static int counter = 0;
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<> dis(1000, 9999);
-    return "__opt_always_reg_" + std::to_string(dis(gen)) + "_" + std::to_string(counter++);
-}
 
 inline void opt_always(XCModule* mod, const std::unordered_set<const void*>& globalVars){
     if (!mod) return;
@@ -240,19 +231,19 @@ inline void opt_always(XCModule* mod, const std::unordered_set<const void*>& glo
         
         if (referencedGlobalVars.empty()) continue; // 如果没有引用的全局变量，跳过
         
-        // 生成随机变量名
-        std::string regVarName = generateRandomVarName();
-        
         // 获取模块的作用域和位置信息
         XCScope* moduleScope = mod;
         xcu::sourcel::SourceL loc = proc->GetLoc();
+        
+        // 生成唯一变量名
+        STRING::StrID regVarId = mod->GenerateUniqueSymbolName("__opt_always_reg_");
         
         // 创建 reg 变量类型（1位 reg）
         XCBuiltInType* regType = MakeBuiltInType(kTK_REG, kTK_UNDEF, false, loc);
         if (!regType) continue;
         
         // 创建 reg 变量声明
-        XCVar* regVar = moduleScope->MakeVar(regType, STRING::StrID(regVarName), loc, 0);
+        XCVar* regVar = moduleScope->MakeVar(regType, regVarId, loc, 0);
         if (!regVar) continue;
         
         
@@ -464,6 +455,8 @@ inline void opt_always(XCModule* mod, const std::unordered_set<const void*>& glo
         // std::cout<<"newBeginEnd--"<<newBeginEnd->GetPrettyPrintedString()<<std::endl;
 
     }
+    if (varList.empty()) return;
+    
     XCProcess* newProc_init = mod->MakeProcess(kTK_INITIAL, newBeginEnd, initLoc);
 
 

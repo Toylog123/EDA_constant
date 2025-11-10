@@ -33,13 +33,13 @@ cd "$ROOT"
 export OPTIMIZATION_HOME="$INSTALL_PREFIX/lib"
 echo "[INFO] OPTIMIZATION_HOME set to: $OPTIMIZATION_HOME"
 
-galaxsim case2.v -dump_design  -dump_json -check_design 
+galaxsim case1.v -dump_design  -dump_json -check_design 
 
 # ./xsim
 
 cp install/lib/liboptimizations.so /root/edacomp_contestant/optLibs/team_chl/
 
-# python3 /root/edacomp_contestant/main.py -run -team team_chl 
+# python3 /root/edacomp_contestant/main.py -run -team team_chl -case case2
 # python3 /root/edacomp_contestant/main.py -run -team team_chl -case openc910_xuantie
 
 # case1 case2 case3 case4 Cores_VeeR_EL2 openc910_xuantie

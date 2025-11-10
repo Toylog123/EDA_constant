@@ -15,6 +15,8 @@
 #include "opt_loop_motion.h"
 #include "opt_alway.h"
 #include "opt_assign.h"
+#include "opt_assign_const.h"
+
 
 #include "df_framework.h"
 #include "df_cfg_build.h"
@@ -35,23 +37,9 @@ using namespace df;
 //    0 = 默认安静
 //    1 = 默认啰嗦
 // =======================================================
-#ifndef DF_DEBUG_DEFAULT
-#define DF_DEBUG_DEFAULT 1
-#endif
 
-// =======================================================
-// ② 运行时开关：DF_DEBUG=1 会覆盖编译期的默认值
-//    注意：这不会改 galaxsim 的命令行，只是你在 shell 里先 export 一下
-// =======================================================
-inline bool DF_VERBOSE() {
-    const char* env = std::getenv("DF_DEBUG");
-    if (env) {
-        // 只要设置了 DF_DEBUG，就按环境变量来
-        return std::string(env) == "1";
-    }
-    // 否则按编译期默认值
-    return DF_DEBUG_DEFAULT != 0;
-}
+
+
 
 
 
@@ -76,7 +64,7 @@ public:
                 if(DF_VERBOSE())
                     std::cout<<"\t\t XCModule ID: "<<mod_num++<<std::endl;
                 
-            // mod->Accept(pass);
+                // mod->Accept(pass);
                 // std::cout<<"mod::::"<<mod->GetPrettyPrintedString()<<std::endl;
                 // 在module级别收集全局变量
                 currentGlobalVars.clear();
@@ -84,9 +72,11 @@ public:
                 
                 // 调用优化函数，传入全局变量集合
                 opt_always(mod, currentGlobalVars);
+                opt_assign_const(mod);
+
                 // continue;
-                opt_assign(mod);
-                continue;
+                // opt_assign(mod);
+                // continue;
                 
                 if(DF_VERBOSE()) {
                     std::cout << "\t\t\t Global variables count: " << currentGlobalVars.size() << std::endl;

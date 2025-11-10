@@ -12,15 +12,6 @@
 namespace df {
 using namespace frontend::xcdb;
 
-// 调试开关
-inline bool DF_VERBOSE_ASSIGN() {
-    const char* env = std::getenv("DF_DEBUG");
-    if (env) {
-        return std::string(env) == "1";
-    }
-    return false;
-}
-
 // 辅助结构：存储数组赋值信息
 struct ArrayAssignInfo {
     XCContAssign* assign;
@@ -73,12 +64,16 @@ inline void optimizeIndexRanges(std::vector<ArrayAssignInfo>& assigns) {
                 if (a.indices[i] != b.indices[i]) {
                     return a.indices[i] < b.indices[i];
                 }
-            }
-            return false;
+    }
+    return false;
         });
 }
 
+
+
+
 inline void opt_assign(XCModule* mod) {
+
     if (!mod) return;
     
     // 只处理 XCContAssign（module 级别的连续赋值，目标一定是全局变量）
@@ -124,7 +119,7 @@ inline void opt_assign(XCModule* mod) {
         std::vector<int> indices;
         if (!extractConstIndices(indexedExpr, indices)) {
             // 如果不是常量索引，跳过（只处理常量索引的情况）
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Skipping non-const index assignment" << std::endl;
             }
             continue;
@@ -143,13 +138,13 @@ inline void opt_assign(XCModule* mod) {
     
     // 如果没有数组赋值，直接返回
     if (arrayAssignsMap.empty()) {
-        if (DF_VERBOSE_ASSIGN()) {
+        if (DF_VERBOSE()) {
             std::cout << "[opt_assign] No array assignments found" << std::endl;
         }
         return;
     }
     
-    if (DF_VERBOSE_ASSIGN()) {
+    if (DF_VERBOSE()) {
         std::cout << "[opt_assign] Found " << arrayAssignsMap.size() 
                   << " arrays with assignments" << std::endl;
     }
@@ -158,8 +153,6 @@ inline void opt_assign(XCModule* mod) {
     xcu::sourcel::SourceL loc = arrayAssignsMap.begin()->second[0].assign->GetLoc();
     
     // 为每个数组创建优化函数
-    static int funcCounter = 0;
-    
     for (auto& entry : arrayAssignsMap) {
         const void* baseVar = entry.first;
         std::vector<ArrayAssignInfo>& assigns = entry.second;
@@ -180,13 +173,13 @@ inline void opt_assign(XCModule* mod) {
         XCType* arrayType = baseSig->GetSigXCType();
         if (!arrayType) continue;
         
-        // 创建函数名
-        std::string funcName = "__opt_assign_array_" + std::to_string(funcCounter++);
+        // 生成唯一符号名
+        STRING::StrID funcId = mod->GenerateUniqueSymbolName("Func_temp");
         
         // 创建函数（返回类型为数组类型）
-        XCFunc* assignFunc = mod->MakeFunc(STRING::StrID(funcName), false, loc);
+        XCFunc* assignFunc = mod->MakeFunc(funcId, false, loc);
         if (!assignFunc) {
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Failed to create function" << std::endl;
             }
             continue;
@@ -195,21 +188,122 @@ inline void opt_assign(XCModule* mod) {
         // 设置函数的上层作用域为module
         assignFunc->SetUpperScope(mod);
         
+        // 设置函数生命周期
+        assignFunc->SetLifetime(frontend::xcdb::kTK_AUTOMATIC);
+        
         // 设置函数返回类型为数组类型
         XCType* retType = nullptr;
         if (auto* unpackedType = dynamic_cast<XCUnpackedArrayType*>(arrayType)) {
-            retType = unpackedType->Copy(false, false);
+            retType = unpackedType->Copy();
         } else if (auto* packedType = dynamic_cast<XCPackedArrayType*>(arrayType)) {
-            retType = packedType->Copy(false, false);
+            retType = packedType->Copy();
         }
-        if (retType) {
-            assignFunc->SetRetType(retType, true);
+        if (!retType) {
+            if (DF_VERBOSE()) {
+                std::cout << "[opt_assign] Failed to create return type" << std::endl;
+            }
+            continue;
+        }
+        assignFunc->SetRetType(retType, true);
+        
+        // 获取函数的返回变量（如果不存在则创建）
+        XCBaseSig* returnVar = assignFunc->GetReturnVar();
+        if (!returnVar) {
+            // 如果 GetReturnVar 返回 nullptr，手动创建返回变量
+            XCVar* newReturnVar = assignFunc->MakeVar(assignFunc->GetRetType()->Copy(), 
+                                                      assignFunc->GetName(), loc);
+            if (!newReturnVar) {
+                if (DF_VERBOSE()) {
+                    std::cout << "[opt_assign] Failed to create function return variable" << std::endl;
+                }
+                continue;
+            }
+            // 标记为函数返回变量
+            newReturnVar->SetFuncRetVariable(true);
+            // 确保返回变量的作用域正确设置
+            newReturnVar->SetUpperScope(assignFunc);
+            returnVar = newReturnVar;
+        }
+        
+        if (!returnVar) {
+            if (DF_VERBOSE()) {
+                std::cout << "[opt_assign] Failed to get or create function return variable" << std::endl;
+            }
+            continue;
+        }
+        
+        // 收集所有assign语句右值表达式中引用的变量（使用set自动去重）
+        std::unordered_set<const void*> referencedVars;
+        for (auto& info : assigns) {
+            if (info.rightExpr) {
+                collectVarRefs(info.rightExpr, referencedVars);
+            }
+        }
+        
+        // 保持参数顺序（原始变量，用于函数调用时传递参数）
+        std::vector<const void*> paramOrder;
+        
+        // 为每个引用的变量创建函数参数
+        for (const void* var : referencedVars) {
+            if (!var) continue;
+            
+            // 获取变量的类型和名称
+            XCBaseSig* baseSig = nullptr;
+            if (auto* node = const_cast<XCNode*>(static_cast<const XCNode*>(var))) {
+                baseSig = dynamic_cast<XCBaseSig*>(node);
+            }
+            
+            if (!baseSig) continue;
+            
+            XCType* varType = baseSig->GetSigXCType();
+            if (!varType) continue;
+            
+            // 生成参数名
+            STRING::StrID paramId = assignFunc->GenerateUniqueSymbolName("__param_");
+            
+            // 创建参数类型（复制变量类型）
+            XCType* paramType = varType->Copy();
+            if (!paramType) {
+                if (DF_VERBOSE()) {
+                    std::cout << "[opt_assign] Failed to copy parameter type" << std::endl;
+                }
+                continue;
+            }
+            
+            // 使用 MakeParam 创建函数参数
+            XCBaseSig* in_sig = assignFunc->MakeVar(paramType, paramId, loc);
+            if (!in_sig) {
+                if (DF_VERBOSE()) {
+                    std::cout << "[opt_assign] Failed to create param for variable" << std::endl;
+                }
+                continue;
+            }
+            in_sig->SetDir(kTK_INPUT);
+           
+            
+            // 创建端口并关联到参数
+            XCPort* port = assignFunc->MakePort(in_sig->GetName(), loc);
+            if (port) {
+                // 设置端口方向
+                port->SetDir(kTK_INPUT);
+                
+                // 创建参数引用表达式作为端口的低连接（low connection）
+                // 对于函数/任务，端口名和低连接名相同
+                XCRefExpr* paramRef = MakeRefExpr(in_sig, loc);
+                if (paramRef) {
+                    port->SetLowConn(paramRef);
+                }
+                
+            }
+            
+            // 保存原始变量以保持顺序（用于函数调用时传递参数）
+            paramOrder.push_back(var);
         }
         
         // 创建函数体的begin-end块
         XCBlock* funcBlock = mod->MakeBlock(STRING::StrID(), loc);
         if (!funcBlock) {
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Failed to create function block" << std::endl;
             }
             continue;
@@ -218,99 +312,66 @@ inline void opt_assign(XCModule* mod) {
         
         XCBeginEnd* funcBody = MakeBeginEnd(funcBlock, loc);
         if (!funcBody) {
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Failed to create function body" << std::endl;
             }
             continue;
         }
         funcBody->SetBlockScope(funcBlock);
         
-        // 创建函数内部临时数组变量（用于返回）
-        std::string tempArrayName = "__opt_assign_temp_array_" + std::to_string(funcCounter);
-        
-        // 复制数组类型
-        XCType* tempArrayType = nullptr;
-        if (auto* unpackedType = dynamic_cast<XCUnpackedArrayType*>(arrayType)) {
-            tempArrayType = unpackedType->Copy(false, false);
-        } else if (auto* packedType = dynamic_cast<XCPackedArrayType*>(arrayType)) {
-            tempArrayType = packedType->Copy(false, false);
-        }
-        
-        if (!tempArrayType) continue;
-        
-        // 创建临时数组变量
-        XCVar* tempArrayVar = funcBlock->MakeVar(tempArrayType, STRING::StrID(tempArrayName), loc, 0);
-        if (!tempArrayVar) {
-            if (DF_VERBOSE_ASSIGN()) {
-                std::cout << "[opt_assign] Failed to create temp array variable" << std::endl;
-            }
-            continue;
-        }
-        
         // 在函数体中：将所有赋值转换为阻塞赋值语句
-        // 按照排序后的顺序执行赋值
+        // 按照排序后的顺序执行赋值，直接赋值给函数名（隐式返回变量）
         for (auto& info : assigns) {
-            // 复制左值表达式（使用临时数组）
-            XCRefExpr* tempArrayRef = MakeRefExpr(tempArrayVar, loc);
-            if (!tempArrayRef) continue;
+            // 创建函数返回变量的引用表达式（函数名作为返回变量）
+            XCRefExpr* funcNameRef = MakeRefExpr(returnVar, loc);
+            if (!funcNameRef) continue;
             
-            // 创建索引表达式：tempArray[indices...]
-            XCIndexedExpr* tempIndexedExpr = MakeIndexedExpr(loc);
-            if (!tempIndexedExpr) continue;
+            // 创建索引表达式：funcName[indices...]
+            XCIndexedExpr* funcIndexedExpr = MakeIndexedExpr(loc);
+            if (!funcIndexedExpr) continue;
             
-            // 设置前缀
-            tempIndexedExpr->SetPrefix(tempArrayRef);
+            // 设置前缀为函数名引用
+            funcIndexedExpr->SetPrefix(funcNameRef);
             
             // 添加索引（使用常量值）
             for (int idx : info.indices) {
                 XCIntVal* idxVal = MakeIntVal(idx, loc);
                 if (idxVal) {
-                    tempIndexedExpr->AppendIndex(idxVal);
+                    funcIndexedExpr->AppendIndex(idxVal);
                 }
             }
             
-            // 复制右值表达式
-            XCExpr* rightCopy = static_cast<XCExpr*>(info.rightExpr->Copy(false, false));
+            // 复制右值表达式（直接使用原始变量，不替换为参数）
+            XCExpr* rightCopy = static_cast<XCExpr*>(info.rightExpr->Copy());
             if (!rightCopy) continue;
             
-            // 创建阻塞赋值语句
-            XCBlockingAssign* blockingAssign = MakeBlockingAssign(
-                tempIndexedExpr,
-                nullptr,  // control
-                rightCopy,
-                kTK_EQUAL,  // op_type
+            // 创建阻塞赋值语句：funcName[indices] = rightExpr
+        XCBlockingAssign* blockingAssign = MakeBlockingAssign(
+                funcIndexedExpr,
+            nullptr,  // control
+            rightCopy,
+            kTK_EQUAL,  // op_type
                 info.assign->GetLoc()
-            );
-            
-            if (blockingAssign) {
+        );
+        
+        if (blockingAssign) {
                 funcBody->AddStmt(blockingAssign);
             }
         }
         
-        // 添加return语句（返回临时数组）
-        XCRefExpr* returnRef = MakeRefExpr(tempArrayVar, loc);
-        if (returnRef) {
-            XCReturn* returnStmt = MakeReturn(returnRef, loc);
-            if (returnStmt) {
-                funcBody->AddStmt(returnStmt);
-            }
-        }
-        
+        // std::cout<<"funcBody size: "<<funcBody->GetStmts().size()<<std::endl;
+    
         // 将函数体设置为函数的语句
-        XCEmpty* emptyStmt = MakeEmptyStmt(loc);
-        if (emptyStmt) {
-            assignFunc->ReplaceStmt(emptyStmt, funcBody, true);
-        }
-        
-        if (DF_VERBOSE_ASSIGN()) {
-            std::cout << "[opt_assign] Created function " << funcName << " with " 
+        assignFunc->InsertStmt(funcBody);
+        if (DF_VERBOSE()) {
+            std::cout << "[opt_assign] Created function " << assignFunc->GetPrettyPrintedString() << " with " 
                       << funcBody->GetStmts().size() << " statements" << std::endl;
         }
-        
+       
         // 创建函数调用表达式：Func()
         XCFunctionCall* funcCall = MakeFuncCall(loc);
         if (!funcCall) {
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Failed to create function call" << std::endl;
             }
             continue;
@@ -319,10 +380,38 @@ inline void opt_assign(XCModule* mod) {
         // 设置函数调用的目标函数
         funcCall->SetFunction(assignFunc, true);
         
+        // 验证参数数量是否一致
+        const auto& funcParams = assignFunc->GetParameters();
+        if (DF_VERBOSE()) {
+            std::cout << "[opt_assign] Function has " << funcParams.size() 
+                      << " parameters, will pass " << paramOrder.size() << " arguments" << std::endl;
+        }
+        
+        // 添加函数调用参数：按照参数顺序添加原始变量的引用
+        // 注意：paramOrder 的顺序必须与参数创建时的顺序一致
+        for (const void* var : paramOrder) {
+            if (!var) continue;
+            
+            // 获取原始变量
+            XCBaseSig* origVar = nullptr;
+            if (auto* node = const_cast<XCNode*>(static_cast<const XCNode*>(var))) {
+                origVar = dynamic_cast<XCBaseSig*>(node);
+            }
+            
+            if (!origVar) continue;
+            
+            // 创建原始变量的引用表达式作为参数
+            XCRefExpr* argRef = MakeRefExpr(origVar, loc);
+            if (argRef) {
+                funcCall->AppendArg(argRef);
+            }
+        }
+        
+        
         // 创建基变量的引用表达式
         XCRefExpr* baseVarRef = MakeRefExpr(baseSig, loc);
         if (!baseVarRef) {
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Failed to create base variable reference" << std::endl;
             }
             continue;
@@ -331,24 +420,30 @@ inline void opt_assign(XCModule* mod) {
         // 创建新的assign语句：assign baseArray = Func()
         XCContAssign* newAssign = mod->MakeContAssign(baseVarRef, funcCall, loc);
         if (!newAssign) {
-            if (DF_VERBOSE_ASSIGN()) {
+            if (DF_VERBOSE()) {
                 std::cout << "[opt_assign] Failed to create new assign statement" << std::endl;
             }
             continue;
         }
-        
+            
         // 删除原来的assign语句
         for (auto& info : assigns) {
             if (info.assign) {
-                mod->RemoveContAssign(info.assign, true);
+                mod->RemoveContAssign(info.assign, false);
             }
         }
         
-        if (DF_VERBOSE_ASSIGN()) {
+        if (DF_VERBOSE()) {
             std::cout << "[opt_assign] Optimization completed for array. Created assign " 
-                      << funcName << "()" << std::endl;
+                      << assignFunc->GetPrettyPrintedString() << "()" << std::endl;
         }
     }
+
+
+
+
+
+
 }
 
 }

@@ -7,12 +7,30 @@
 #include "ast/node/xc_scope.h"
 #include "ast/node/xc_design.h"
 #include <unordered_set>
+#include <string>
 
 using namespace frontend::xcdb;
 namespace df{
 
 std::string getVarScopeInfo(const void* var);
 
+#ifndef DF_DEBUG_DEFAULT
+#define DF_DEBUG_DEFAULT 0
+#endif
+
+// =======================================================
+// ② 运行时开关：DF_DEBUG=1 会覆盖编译期的默认值
+//    注意：这不会改 galaxsim 的命令行，只是你在 shell 里先 export 一下
+// =======================================================
+inline bool DF_VERBOSE() {
+    const char* env = std::getenv("DF_DEBUG");
+    if (env) {
+        // 只要设置了 DF_DEBUG，就按环境变量来
+        return std::string(env) == "1";
+    }
+    // 否则按编译期默认值
+    return DF_DEBUG_DEFAULT != 0;
+}
 
 // 一个表达式由“运算类型 + 操作数等价类”判等（忽略交换律顺序等可以加归一化）
 // 这里用指针集合作为简化标识
