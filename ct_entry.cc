@@ -13,8 +13,8 @@
 #include "opt_copy_propagate.h"
 #include "opt_deadcode_eliminate.h"
 #include "opt_loop_motion.h"
-
-
+#include "opt_alway.h"
+#include "opt_assign.h"
 
 #include "df_framework.h"
 #include "df_cfg_build.h"
@@ -36,7 +36,7 @@ using namespace df;
 //    1 = 默认啰嗦
 // =======================================================
 #ifndef DF_DEBUG_DEFAULT
-#define DF_DEBUG_DEFAULT 0
+#define DF_DEBUG_DEFAULT 1
 #endif
 
 // =======================================================
@@ -52,13 +52,6 @@ inline bool DF_VERBOSE() {
     // 否则按编译期默认值
     return DF_DEBUG_DEFAULT != 0;
 }
-
-
-
-// steal 函数已在 df_cfg_build.h 中定义
-
-
-
 
 
 
@@ -84,10 +77,16 @@ public:
                     std::cout<<"\t\t XCModule ID: "<<mod_num++<<std::endl;
                 
             // mod->Accept(pass);
-                
+                // std::cout<<"mod::::"<<mod->GetPrettyPrintedString()<<std::endl;
                 // 在module级别收集全局变量
                 currentGlobalVars.clear();
                 collectGlobalVars(mod, currentGlobalVars);
+                
+                // 调用优化函数，传入全局变量集合
+                opt_always(mod, currentGlobalVars);
+                // continue;
+                opt_assign(mod);
+                continue;
                 
                 if(DF_VERBOSE()) {
                     std::cout << "\t\t\t Global variables count: " << currentGlobalVars.size() << std::endl;
@@ -298,7 +297,7 @@ extern "C" void CTOptimizations(frontend::xcdb::XCDesign* design) {
     w.VisitXCDesign(design);
 
     if(DF_VERBOSE())
-        std::cout << "[version 1.0.0 CTOptimizations] done.\n";
+        std::cout << "[version 2.0.0 CTOptimizations] done.\n";
 }
 
 struct Pass : XCListener {

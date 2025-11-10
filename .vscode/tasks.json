@@ -35,7 +35,7 @@
         "label": "run galaxsim (-dump_design)",
         "type": "shell",
         "command": "galaxsim",
-        "args": ["case1.v", "-dump_design"],
+        "args": ["case2.v", "-dump_design"],
         "options": {
           "env": {
             "OPTIMIZATION_HOME": "${workspaceFolder}/install/lib"

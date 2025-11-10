@@ -1,31 +1,21 @@
-module traffic_light_controller (
-    input logic [1:0] signal,  // 2-bit input signal
-    output logic red,          // Red light output
-    output logic yellow,       // Yellow light output
-    output logic green         // Green light output
-);
+module euclidean_distance_example;
 
-always_comb begin
-    // 默认状态为全灯熄灭
-    red = 0;
-    yellow = 0;
-    green = 0;
+    // 定义函数，输入两个点的坐标，返回计算出的距离
+    function real euclidean_distance(input real x1, input real y1, input real x2, input real y2);
+        begin
+            // 计算欧几里得距离
+            euclidean_distance = sqrt((x2 - x1)**2 + (y2 - y1)**2);
+        end
+    endfunction
 
-    case (signal)
-        2'b00: begin
-            red = 1;     // 信号为 00 时，红灯亮
-        end
-        2'b01: begin
-            yellow = 1;  // 信号为 01 时，黄灯亮
-        end
-        2'b10: begin
-            green = 1;   // 信号为 10 时，绿灯亮
-        end
-        default: begin
-            // 未定义的信号状态，红灯亮
-            red = 1;     
-        end
-    endcase
-end
+    // 测试代码
+    initial begin
+        real dist;
 
+        // 调用函数并获取结果
+        dist = euclidean_distance(1.0, 2.0, 4.0, 6.0);
+
+        // 显示结果
+        $display("The distance between (1.0, 2.0) and (4.0, 6.0) is: %0f", dist); // 输出: The distance between (1.0, 2.0) and (4.0, 6.0) is: 5.000000
+    end
 endmodule
