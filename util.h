@@ -770,4 +770,58 @@ inline void collectDefinedVars(XCNode* node, std::unordered_set<const void*>& va
     // 表达式节点不定义变量，只引用变量，所以不需要处理
 }
 
+struct Pass : XCListener {
+    // void PostAction(XCModule* node) override { 
+    //         std::cout<<node->GetXCClassName()<<"-:-"<<node->GetPrettyPrintedString()<<std::endl;
+    // }
+
+    void PostAction(XCProcess* node) override { 
+            // std::cout<<node->GetXCClassName()<<"-:-"<<node->GetPrettyPrintedString()<<std::endl;
+            std::cout<<node->GetXCClassName()<<"(with GetStmt):-"<<node->GetStmt()->GetPrettyPrintedString()<<std::endl;
+            if(node->GetStmt()->IsBeginEndStmt()){
+                for(auto* s_stmt:node->GetStmt()->AsBeginEndStmt()->GetBlockScope()->GetSigs()){
+                std::cout<<"with process->GetStmt()->GetStmts():-"<<s_stmt->GetPrettyPrintedString()<<std::endl;
+            }
+            }
+            
+            // std::cout<<"GetLabelScope:\t"<<node->GetStmt()->GetLabelScope() ->GetPrettyPrintedString()<<std::endl;
+    }
+    void PostAction(XCExpr* node) override { 
+        std::cout<<node->GetXCClassName()<<"-:\t"<<node->GetPrettyPrintedString()<<std::endl;
+    }
+    // void PostAction(XCStmt* node) override { 
+    //     std::cout<<node->GetXCClassName()<<"::\t"<<node->GetPrettyPrintedString()<<std::endl;
+    // }
+
+//     // void PostAction(XCLibrary* node) override { 
+//     //     std::cout<<node->GetXCClassName()<<"::\t"<<node->GetPrettyPrintedString()<<std::endl;
+//     // }
+
+
+//     // void PostAction(XCRefExpr* node) override { 
+//     //     std::cout<<node->GetPrettyPrintedString()<<":"<<node->GetXCClassName()<<":"<<node->IsConstExpr()<<":"<<node->GetOrigName()<<":"<<node->GetName()<<std::endl;
+//     //     // MakeEmptyStmt();
+//     // }
+
+        // void PostAction(XCScope* node) override { 
+        // std::cout<<node->GetXCClassName()<<"-:\t"<<node->GetPrettyPrintedString()<<std::endl;
+        // }
+
+        // void PostAction(XCBlock* node) override {
+        //     std::cout<<node->GetXCClassName()<<std::endl; 
+        //     for(auto* xcp:node->GetSigs()){
+        //         std::cout<<"\t"<<xcp->GetPrettyPrintedString();
+        //     }
+        //     std::cout<<std::endl;
+        // }
+
+//     void PostAction(XCBlock* node) override { 
+//         int random_num = 100 + rand() % 900;
+//         // std::cout << "[RANDOM] 三位随机数: " << random_num << std::endl;
+
+//         std::cout<<"000"<<random_num<<"\t"<<node->GetXCClassName()<<"\tchlout:\t"<<node->GetPrettyPrintedString()<<random_num<<"\t111"<<std::endl;
+        
+    
+} pass;
+
 }//namespace df

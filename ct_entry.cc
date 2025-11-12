@@ -16,7 +16,9 @@
 #include "opt_alway.h"
 #include "opt_assign.h"
 #include "opt_assign_const.h"
-
+#include "opt_const_move.h"
+#include "opt_bitwidth_chl.h"
+// #include "opt_loop_peel.h"
 
 #include "df_framework.h"
 #include "df_cfg_build.h"
@@ -71,12 +73,17 @@ public:
                 collectGlobalVars(mod, currentGlobalVars);
                 
                 // 调用优化函数，传入全局变量集合
-                opt_always(mod, currentGlobalVars);
-                opt_assign_const(mod);
+                opt_always(mod, currentGlobalVars);    //ok
+                // opt_assign_const(mod);  
+                opt_assign(mod);                                //ok
+                opt_const_move (mod);   
+                                     
+                
+                // opt_bitwidth_chl(mod);
+                
+                // continue;
+                // opt_local_array_loop_peel(mod);
 
-                // continue;
-                // opt_assign(mod);
-                // continue;
                 
                 if(DF_VERBOSE()) {
                     std::cout << "\t\t\t Global variables count: " << currentGlobalVars.size() << std::endl;
@@ -106,21 +113,22 @@ public:
         XCScope* upperScope = p->GetUpperScope();
         while (upperScope) {
             if (dynamic_cast<XCFunc*>(upperScope)) {
-                // 在函数内部，跳过优化
-                if (DF_VERBOSE()) {
-                    std::cout << "\t\t\t Skipping process in function" << std::endl;
-                }
                 return;
             }
             upperScope = upperScope->GetUpperScope();
         }
-
-        opt_concat(p);
-        opt_one_or_zero_expr(p);
+        
+        
         // return;
 
         const int MAX_PASSES = 10;
         bool changed;
+        bool rd_const_changed;
+        bool rd_copy_propagate_changed;
+        bool lv_dce_changed;
+        bool ae_loop_invariant_motion_changed;
+        
+
         bool one_circle_changed=true;
         int passNum = 0;
         CFG g;
@@ -170,19 +178,19 @@ public:
             rd.solve();
 
             //***************************基于RD流图的优化**********************************
-            changed= ConstantOptimizer::optimize(p, g, rd.states, currentGlobalVars);
-            // changed= CopyPropagator::propagate(p, g, rd.states) || changed;
+            rd_const_changed= ConstantOptimizer::optimize(p, g, rd.states, currentGlobalVars);
+
+            if (rd_const_changed) {
+                one_circle_changed=true;
+                
+            }
+
+            rd_copy_propagate_changed= CopyPropagator::propagate(p, g, rd.states, currentGlobalVars);
 
             // 如果常量传播修改了AST，需要重新生成CFG
-            if (changed) {
+            if (rd_copy_propagate_changed) {
                 one_circle_changed=true;
-                // if (DF_VERBOSE()) {
-                //     std::cout << "[Pass " << passNum << "] Constant propagation changed AST, rebuilding CFG...\n";
-                // }
-                // if (!buildCFG(p, g)) {
-                //     break;
-                // }
-                // changed=false;
+                
             }
 
             
@@ -205,62 +213,60 @@ public:
             }
             
             if (!lv_all_empty) {
-                changed = DeadCodeEliminator::eliminate(p, g, lv.states, currentGlobalVars);
+                lv_dce_changed = DeadCodeEliminator::eliminate(p, g, lv.states, currentGlobalVars);
             } else if (DF_VERBOSE()) {
                 std::cout << "[Pass " << passNum << "] LV is empty → skip DCE.\n";
             }
 
             // 如果死代码消除修改了AST，需要重新生成CFG
-            if (changed) {
+            if (lv_dce_changed) {
                 one_circle_changed=true;
-                if (DF_VERBOSE()) {
-                    std::cout << "[Pass " << passNum << "] Dead code elimination changed AST, rebuilding CFG...\n";
-                }
-                if (!buildCFG(p, g)) {
-                    break;
-                }
-                changed=false;
+                
             }
 
-            ////////////////////////////////////////////////////构建AE流图///////////////////////////////////////////////////////////
-
-            // 第一步：收集所有表达式（ALL_EXPR）
-            std::unordered_set<ExprKey, ExprKeyHash> allExprs;
-            collectAllExprs(g, allExprs);
-            
-            // 第二步：构建可用表达式流图
-            Solver<ExprKey,ExprKeyHash> ae(g, Direction::Forward, MeetOp::Intersection);
-            ae.initialize([&](BasicBlock& bb, Solver<ExprKey,ExprKeyHash>::State& S){
-                computeGenKillAE(bb, S, allExprs);
-            });
-            ae.solve();
-
-            // 
-            
-            /*****************************基于AE流图的优化********************************** */
-            
-            if (passNum == 1) {
-                // 重新构建 RD 流图，用于循环不变量外提
-                Solver<Def,DefHash> rd_for_loop(g, Direction::Forward,  MeetOp::Union);
-                rd_for_loop.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
-                    computeGenRD(bb, S);
-                });
-                // 在所有 GEN 计算完后，计算所有块的 KILL
-                computeKillRD(g, rd_for_loop.states);
-                rd_for_loop.solve();
-
-                changed = LoopInvariantMotion::hoist(p, g, ae.states, rd_for_loop.states, currentGlobalVars);
-                if (changed){
-                    one_circle_changed=true;
-                }
+            if (DF_VERBOSE()) {
+                std::cout << "[Pass " << passNum << "]\n";
             }
-
-            // std::cout<<"--------------------------------"<<std::endl;
 
         }
 
         
+        ////////////////////////////////////////////////////构建AE流图///////////////////////////////////////////////////////////
 
+        // 第一步：收集所有表达式（ALL_EXPR）
+        std::unordered_set<ExprKey, ExprKeyHash> allExprs;
+        collectAllExprs(g, allExprs);
+        
+        // 第二步：构建可用表达式流图
+        Solver<ExprKey,ExprKeyHash> ae(g, Direction::Forward, MeetOp::Intersection);
+        ae.initialize([&](BasicBlock& bb, Solver<ExprKey,ExprKeyHash>::State& S){
+            computeGenKillAE(bb, S, allExprs);
+        });
+        ae.solve();
+
+        // 
+        
+        /*****************************基于AE流图的优化********************************** */
+        
+        
+        // 重新构建 RD 流图，用于循环不变量外提
+        Solver<Def,DefHash> rd_for_loop(g, Direction::Forward,  MeetOp::Union);
+        rd_for_loop.initialize([&](BasicBlock& bb, Solver<Def,DefHash>::State& S){
+            computeGenRD(bb, S);
+        });
+        // 在所有 GEN 计算完后，计算所有块的 KILL
+        computeKillRD(g, rd_for_loop.states);
+        rd_for_loop.solve();
+
+        changed = LoopInvariantMotion::hoist(p, g, ae.states, rd_for_loop.states, currentGlobalVars);
+        if (changed){
+            one_circle_changed=true;
+        }
+
+        
+        
+        opt_one_or_zero_expr(p);
+        opt_concat(p);
 
 
 
@@ -290,59 +296,7 @@ extern "C" void CTOptimizations(frontend::xcdb::XCDesign* design) {
         std::cout << "[version 2.0.0 CTOptimizations] done.\n";
 }
 
-struct Pass : XCListener {
-    // void PostAction(XCModule* node) override { 
-    //         std::cout<<node->GetXCClassName()<<"-:-"<<node->GetPrettyPrintedString()<<std::endl;
-    // }
 
-    void PostAction(XCProcess* node) override { 
-            // std::cout<<node->GetXCClassName()<<"-:-"<<node->GetPrettyPrintedString()<<std::endl;
-            std::cout<<node->GetXCClassName()<<"(with GetStmt):-"<<node->GetStmt()->GetPrettyPrintedString()<<std::endl;
-            if(node->GetStmt()->IsBeginEndStmt()){
-                for(auto* s_stmt:node->GetStmt()->AsBeginEndStmt()->GetBlockScope()->GetSigs()){
-                std::cout<<"with process->GetStmt()->GetStmts():-"<<s_stmt->GetPrettyPrintedString()<<std::endl;
-            }
-            }
-            
-            // std::cout<<"GetLabelScope:\t"<<node->GetStmt()->GetLabelScope() ->GetPrettyPrintedString()<<std::endl;
-    }
-    // void PostAction(XCExpr* node) override { 
-    //     std::cout<<node->GetXCClassName()<<"-:\t"<<node->GetPrettyPrintedString()<<std::endl;
-    // }
-    // void PostAction(XCStmt* node) override { 
-    //     std::cout<<node->GetXCClassName()<<"::\t"<<node->GetPrettyPrintedString()<<std::endl;
-    // }
-
-//     // void PostAction(XCLibrary* node) override { 
-//     //     std::cout<<node->GetXCClassName()<<"::\t"<<node->GetPrettyPrintedString()<<std::endl;
-//     // }
-
-
-//     // void PostAction(XCRefExpr* node) override { 
-//     //     std::cout<<node->GetPrettyPrintedString()<<":"<<node->GetXCClassName()<<":"<<node->IsConstExpr()<<":"<<node->GetOrigName()<<":"<<node->GetName()<<std::endl;
-//     //     // MakeEmptyStmt();
-//     // }
-
-        // void PostAction(XCScope* node) override { 
-        // std::cout<<node->GetXCClassName()<<"-:\t"<<node->GetPrettyPrintedString()<<std::endl;
-        // }
-
-        // void PostAction(XCBlock* node) override {
-        //     std::cout<<node->GetXCClassName()<<std::endl; 
-        //     for(auto* xcp:node->GetSigs()){
-        //         std::cout<<"\t"<<xcp->GetPrettyPrintedString();
-        //     }
-        //     std::cout<<std::endl;
-        // }
-
-//     void PostAction(XCBlock* node) override { 
-//         int random_num = 100 + rand() % 900;
-//         // std::cout << "[RANDOM] 三位随机数: " << random_num << std::endl;
-
-//         std::cout<<"000"<<random_num<<"\t"<<node->GetXCClassName()<<"\tchlout:\t"<<node->GetPrettyPrintedString()<<random_num<<"\t111"<<std::endl;
-        
-    
-} pass;
 
 
 // if (DF_VERBOSE()) {

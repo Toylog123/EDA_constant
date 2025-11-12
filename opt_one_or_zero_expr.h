@@ -207,6 +207,7 @@ public:
     //     parent_node = saved_parent;
     // }
     
+
     // // 处理连续赋值语句
     // void VisitXCAssign(XCAssign* assign) override {
     //     if (!assign) return;
@@ -266,7 +267,7 @@ public:
     void VisitXCBinary(XCBinary* bin) override {
         // std::cout<<"ExprSimplifier: VisitXCBinary: "<<bin->GetPrettyPrintedString()<<std::endl;
         // return;
-
+        // std::cout<<"VisitXCBinary::::"<<bin->GetPrettyPrintedString()<<std::endl;
         if (!bin) return;
         
         XCExpr* left = bin->GetLeft();
@@ -753,6 +754,27 @@ public:
         if (thenExpr) TraverseNode(thenExpr);
         if (elseExpr) TraverseNode(elseExpr);
         
+        parent_node = saved_parent;
+    }
+    
+    // 处理连接表达式 - 遍历所有元素
+    void VisitXCConcat(XCConcat* concat) override {
+        if (!concat) return;
+        
+        // 保存父节点（concat 的父节点），用于后续替换 concat 本身
+        XCNode* saved_parent = parent_node;
+        
+        // 设置 parent_node = concat，用于遍历 concat 的子元素
+        parent_node = concat;
+        
+        // 遍历所有元素
+        for (auto* elem : concat->GetElements()) {
+            if (elem) {
+                TraverseNode(elem);
+            }
+        }
+        
+        // 恢复父节点（concat 的父节点），用于替换 concat 本身
         parent_node = saved_parent;
     }
 };

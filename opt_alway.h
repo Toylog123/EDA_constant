@@ -79,7 +79,7 @@ inline void opt_always(XCModule* mod, const std::unordered_set<const void*>& glo
         token_type procType = proc->GetType();
         if (procType != kTK_ALWAYS) continue;
         
-        // 检查触发条件是否为 posedge 或 negedge
+        
         XCStmt* stmt = proc->GetStmt();
         if (!stmt) continue;
         
@@ -103,19 +103,15 @@ inline void opt_always(XCModule* mod, const std::unordered_set<const void*>& glo
         const auto& sens = eventCtrl->GetSens();
         for (XCExpr* sensExpr : sens) {
             // std::cout<<"sensExpr=="<<sensExpr->GetXCClassName()<<"\t"<<sensExpr->GetPrettyPrintedString()<<std::endl;
- 
             if (auto* eventExpr = dynamic_cast<XCEventExpr*>(sensExpr)) {
                 token_type edge = eventExpr->GetEdge();
-
-                // std::cout<<"edge:::"<<edge<<"\ttype::"<<eventExpr->GetTypeToken();
-                // std::cout<<std::endl;
                 if (edge == kTK_POSEDGE || edge == kTK_NEGEDGE) {
                     hasEdge = true;
                 }
             }
         }
         
-        // 只有当有边沿信号且信号名称包含 "clk" 时才继续检查
+        
         if (!hasEdge) {
             continue;
         }
@@ -171,31 +167,33 @@ inline void opt_always(XCModule* mod, const std::unordered_set<const void*>& glo
             //     XCVisitor::TraverseXCStmt(node);
             // }
         };
-        
-        // 统计顶层语句数量
-        if (auto* be = dynamic_cast<XCBeginEnd*>(bodyStmt)) {
-            // 如果是 begin-end 块，统计其中的顶层语句数量
-            stmtCount = be->GetStmts().size();
-            if (stmtCount < 5) {
-                // 检查是否存在循环
-                LoopChecker loopChecker(hasLoop);
-                bodyStmt->Accept(loopChecker);
-            }
-        } else {
-            // 如果不是 begin-end 块，只有一条语句
-            stmtCount = 1;
-            // 检查是否存在循环
-            LoopChecker loopChecker(hasLoop);
-            bodyStmt->Accept(loopChecker);
-        }
+
+        LoopChecker loopChecker(hasLoop);
+        bodyStmt->Accept(loopChecker);
+
+
+        // // 统计顶层语句数量
+        // if (auto* be = dynamic_cast<XCBeginEnd*>(bodyStmt)) {
+        //     // 如果是 begin-end 块，统计其中的顶层语句数量
+        //     stmtCount = be->GetStmts().size();
+        //     if (stmtCount < 5) {
+        //         // 检查是否存在循环
+        //         LoopChecker loopChecker(hasLoop);
+        //         bodyStmt->Accept(loopChecker);
+        //     }
+        // } else {
+        //     // 如果不是 begin-end 块，只有一条语句
+        //     stmtCount = 1;
+        //     // 检查是否存在循环
+        //     LoopChecker loopChecker(hasLoop);
+        //     bodyStmt->Accept(loopChecker);
+        // }
         
         // 如果不存在循环且语句数量小于5，则跳过
-        if (!hasLoop && stmtCount < 5) {
-            continue;
+        if (hasLoop) {
+            // 满足所有条件，添加到处理列表
+            toProcess.push_back({proc, it});
         }
-        
-        // 满足所有条件，添加到处理列表
-        toProcess.push_back({proc, it});
     }
     
 

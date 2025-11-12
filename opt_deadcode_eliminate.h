@@ -121,6 +121,7 @@ class DeadCodeEliminator {
             }
             
             for (auto* stmt : toDelete) {
+                // std::cout<<"stmt::::"<<stmt->GetPrettyPrintedString()<<std::endl;
                 // 检查被赋值的变量是否在 process 内（包括子 scope）定义
                 bool canDelete = true;
                 if (auto* left = getLeftExpr(stmt)) {

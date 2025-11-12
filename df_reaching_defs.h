@@ -11,7 +11,8 @@
 //
 // 1. GEN集合计算（computeGenRD）：
 //    - 遍历基本块中的每个赋值语句（阻塞赋值、非阻塞赋值、过程连续赋值等）
-//    - 使用 pickDefinedVar() 提取被定义的变量（支持普通变量、数组、结构体成员等）
+//    - 使用 pickDefinedVar()
+//    提取被定义的变量（支持普通变量、数组、结构体成员等）
 //    - 将每个定义记录为 Def{变量指针, 语句指针}，加入该基本块的GEN集合
 //    - 对于数组元素赋值（如 h[i] = ...），定义为对数组基变量 h 的定义
 //
@@ -53,7 +54,8 @@
 //        - 如果索引变量未被重新定义，且索引表达式相同，则可以 KILL
 //
 // 3. 完整赋值 vs 数组元素赋值：
-//    - 完整赋值（h = ...）会 KILL 所有对 h 的数组元素赋值（h[0], h[1], h[i] 等）
+//    - 完整赋值（h = ...）会 KILL 所有对 h 的数组元素赋值（h[0], h[1], h[i]
+//    等）
 //    - 数组元素赋值（h[i] = ...）不会 KILL 完整赋值（部分写不影响完整写）
 //    - 数组元素赋值之间：只有当索引匹配且索引变量未重新定义时才 KILL
 //
@@ -77,227 +79,246 @@ using namespace frontend::xcdb;
 
 // 一个"定义"由 (变量ID, 语句指针) 唯一标识
 struct Def {
-    const void* var;      // 指向 XCBaseSig/XCVar 等作为"标识"
-    const XCStmt* site;   // 定义出现的语句
-    bool operator==(const Def& o) const { return var==o.var && site==o.site; }
-    void dump(std::ostream& os) const {
-        os << "RD:";
-        // 先将 const void* 转换为 const XCNode*，然后进行类型检查
-        const XCNode* node = static_cast<const XCNode*>(var);
-        if (node) {
-            // 获取作用域信息
-            std::string scopeInfo = getVarScopeInfo(var);
-            
-            // 尝试转换为具体类型并打印
-            if (const XCVar* var_t = dynamic_cast<const XCVar*>(node)) {
-                os << "(XCVar: " << var_t->GetPrettyPrintedString();
-            } else if (const XCBaseSig* base_sig = dynamic_cast<const XCBaseSig*>(node)) {
-                // 处理其他 XCBaseSig 派生类（如 XCNet 等）
-                os << "(XCBaseSig: " << base_sig->GetPrettyPrintedString();
-            } else {
-                // 兜底：如果是 XCNode 类型，也能打印
-                os << "(XCNode: " << node->GetPrettyPrintedString();
-            }
-            
-            // 添加作用域信息
-            if (!scopeInfo.empty()) {
-                os << " [scope: " << scopeInfo << "]";
-            }
-            os << ")";
-        } else {
-            // 如果无法转换，显示指针地址
-            os << "(var: @" << var << ")";
-        }
-        os << " @ (XCStmt: " << site->GetPrettyPrintedString() << ")";
+  const void* var;     // 指向 XCBaseSig/XCVar 等作为"标识"
+  const XCStmt* site;  // 定义出现的语句
+  Def() = default;
+  Def(const void* v, const XCStmt* s) : var(v), site(s) {}
+  bool operator==(const Def& o) const { return var == o.var && site == o.site; }
+  void dump(std::ostream& os) const {
+    os << "RD:";
+    // 先将 const void* 转换为 const XCNode*，然后进行类型检查
+    const XCNode* node = static_cast<const XCNode*>(var);
+    if (node) {
+      // 获取作用域信息
+      std::string scopeInfo = df::getVarScopeInfo(var);
+
+      // 尝试转换为具体类型并打印
+      if (const XCVar* var_t = dynamic_cast<const XCVar*>(node)) {
+        os << "(XCVar: " << var_t->GetPrettyPrintedString();
+      } else if (const XCBaseSig* base_sig =
+                     dynamic_cast<const XCBaseSig*>(node)) {
+        // 处理其他 XCBaseSig 派生类（如 XCNet 等）
+        os << "(XCBaseSig: " << base_sig->GetPrettyPrintedString();
+      } else {
+        // 兜底：如果是 XCNode 类型，也能打印
+        os << "(XCNode: " << node->GetPrettyPrintedString();
+      }
+
+      // 添加作用域信息
+      if (!scopeInfo.empty()) {
+        os << " [scope: " << scopeInfo << "]";
+      }
+      os << ")";
+    } else {
+      // 如果无法转换，显示指针地址
+      os << "(var: @" << var << ")";
     }
+    os << " @ (XCStmt: " << site->GetPrettyPrintedString() << ")";
+  }
 };
 struct DefHash {
-    size_t operator()(const Def& d) const {
-        return std::hash<const void*>()(d.var) ^ (std::hash<const void*>()(d.site)<<1);
-    }
+  size_t operator()(const Def& d) const {
+    return std::hash<const void*>()(d.var) ^
+           (std::hash<const void*>()(d.site) << 1);
+  }
 };
 
 // 辅助函数：检查是否为数组元素赋值（部分写）
 inline bool isArrayElementWrite(const XCExpr* lval) {
-    if (!lval) return false;
-    // 如果最外层是数组索引表达式，则是数组元素赋值
-    return dynamic_cast<const XCIndexedExpr*>(lval) != nullptr;
+  if (!lval)
+    return false;
+  // 如果最外层是数组索引表达式，则是数组元素赋值
+  return dynamic_cast<const XCIndexedExpr*>(lval) != nullptr;
 }
 
 // 辅助函数：检查数组索引是否为常量
 // 如果索引是常量（如 h[0]），返回 true；如果是变量（如 h[i]），返回 false
 inline bool hasConstantIndex(const XCExpr* lval) {
-    if (!lval) return false;
-    
-    const XCIndexedExpr* idx = dynamic_cast<const XCIndexedExpr*>(lval);
-    if (!idx) return false;
-    
-    // 检查所有索引是否都是常量
-    for (auto it = idx->BeginIndex(); it != idx->EndIndex(); ++it) {
-        const XCExpr* indexExpr = *it;
-        if (!indexExpr) return false;
-        
-        // 使用 IsConstExpr 检查索引表达式是否为常量
-        // 注意：这里可能需要 resolve_table，但我们可以先尝试
-        if (!indexExpr->IsConstExpr(nullptr)) {
-            return false; // 至少有一个索引不是常量
-        }
+  if (!lval)
+    return false;
+
+  const XCIndexedExpr* idx = dynamic_cast<const XCIndexedExpr*>(lval);
+  if (!idx)
+    return false;
+
+  // 检查所有索引是否都是常量
+  for (auto it = idx->BeginIndex(); it != idx->EndIndex(); ++it) {
+    const XCExpr* indexExpr = *it;
+    if (!indexExpr)
+      return false;
+
+    // 使用 IsConstExpr 检查索引表达式是否为常量
+    // 注意：这里可能需要 resolve_table，但我们可以先尝试
+    if (!indexExpr->IsConstExpr(nullptr)) {
+      return false;  // 至少有一个索引不是常量
     }
-    
-    return true; // 所有索引都是常量
+  }
+
+  return true;  // 所有索引都是常量
 }
 
 // 辅助函数：从数组索引表达式中提取索引变量
 // 返回所有在索引表达式中使用的变量集合
-inline void extractIndexVars(const XCExpr* lval, std::unordered_set<const void*>& indexVars) {
-    if (!lval) return;
-    
-    const XCIndexedExpr* idx = dynamic_cast<const XCIndexedExpr*>(lval);
-    if (!idx) return;
-    
-    // 遍历所有索引表达式，递归收集变量引用
-    for (auto it = idx->BeginIndex(); it != idx->EndIndex(); ++it) {
-        const XCExpr* indexExpr = *it;
-        if (!indexExpr) continue;
-        
-        // 如果索引是常量，跳过
-        if (indexExpr->IsConstExpr(nullptr)) continue;
-        
-        // 递归收集索引表达式中的所有变量引用
-        // 处理各种表达式类型
-        if (auto* ref = dynamic_cast<const XCRefExpr*>(indexExpr)) {
-            if (auto* tgt = ref->GetTarget()) {
-                indexVars.insert(tgt);
-            }
-        } else if (auto* bin = dynamic_cast<const XCBinary*>(indexExpr)) {
-            // 二元表达式：递归处理左右操作数
-            extractIndexVars(bin->GetLeft(), indexVars);
-            extractIndexVars(bin->GetRight(), indexVars);
-        } else if (auto* unary = dynamic_cast<const XCUnary*>(indexExpr)) {
-            // 一元表达式：递归处理操作数
-            extractIndexVars(unary->GetArg(), indexVars);
-        } else if (auto* ternary = dynamic_cast<const XCTernary*>(indexExpr)) {
-            // 三元表达式：递归处理所有分支
-            extractIndexVars(ternary->GetIfExpr(), indexVars);
-            extractIndexVars(ternary->GetThenExpr(), indexVars);
-            extractIndexVars(ternary->GetElseExpr(), indexVars);
-        } else if (auto* indexed = dynamic_cast<const XCIndexedExpr*>(indexExpr)) {
-            // 嵌套索引表达式：递归处理
-            extractIndexVars(indexed, indexVars);
-        }
-        // 对于其他类型的表达式，暂时跳过（可以后续扩展）
+inline void extractIndexVars(const XCExpr* lval,
+                             std::unordered_set<const void*>& indexVars) {
+  if (!lval)
+    return;
+
+  const XCIndexedExpr* idx = dynamic_cast<const XCIndexedExpr*>(lval);
+  if (!idx)
+    return;
+
+  // 遍历所有索引表达式，递归收集变量引用
+  for (auto it = idx->BeginIndex(); it != idx->EndIndex(); ++it) {
+    const XCExpr* indexExpr = *it;
+    if (!indexExpr)
+      continue;
+
+    // 如果索引是常量，跳过
+    if (indexExpr->IsConstExpr(nullptr))
+      continue;
+
+    // 递归收集索引表达式中的所有变量引用
+    // 处理各种表达式类型
+    if (auto* ref = dynamic_cast<const XCRefExpr*>(indexExpr)) {
+      if (auto* tgt = ref->GetTarget()) {
+        indexVars.insert(tgt);
+      }
+    } else if (auto* bin = dynamic_cast<const XCBinary*>(indexExpr)) {
+      // 二元表达式：递归处理左右操作数
+      extractIndexVars(bin->GetLeft(), indexVars);
+      extractIndexVars(bin->GetRight(), indexVars);
+    } else if (auto* unary = dynamic_cast<const XCUnary*>(indexExpr)) {
+      // 一元表达式：递归处理操作数
+      extractIndexVars(unary->GetArg(), indexVars);
+    } else if (auto* ternary = dynamic_cast<const XCTernary*>(indexExpr)) {
+      // 三元表达式：递归处理所有分支
+      extractIndexVars(ternary->GetIfExpr(), indexVars);
+      extractIndexVars(ternary->GetThenExpr(), indexVars);
+      extractIndexVars(ternary->GetElseExpr(), indexVars);
+    } else if (auto* indexed = dynamic_cast<const XCIndexedExpr*>(indexExpr)) {
+      // 嵌套索引表达式：递归处理
+      extractIndexVars(indexed, indexVars);
     }
-    
-    // 递归处理前缀（如 arr[i][j]）
-    if (auto* prefix = idx->GetPrefix()) {
-        // 注意：这里不应该递归到前缀，因为前缀是数组本身，不是索引
-        // 但如果是嵌套索引（如 arr[i][j]），我们需要处理
-        if (dynamic_cast<const XCIndexedExpr*>(prefix)) {
-            extractIndexVars(prefix, indexVars);
-        }
+    // 对于其他类型的表达式，暂时跳过（可以后续扩展）
+  }
+
+  // 递归处理前缀（如 arr[i][j]）
+  if (auto* prefix = idx->GetPrefix()) {
+    // 注意：这里不应该递归到前缀，因为前缀是数组本身，不是索引
+    // 但如果是嵌套索引（如 arr[i][j]），我们需要处理
+    if (dynamic_cast<const XCIndexedExpr*>(prefix)) {
+      extractIndexVars(prefix, indexVars);
     }
+  }
 }
 
 // 辅助函数：检查索引变量是否在基本块中被定义
-inline bool areIndexVarsRedefined(const XCExpr* lval, const std::unordered_set<Def,DefHash>& GEN) {
-    if (!lval) return false;
-    
-    std::unordered_set<const void*> indexVars;
-    extractIndexVars(lval, indexVars);
-    
-    if (indexVars.empty()) return false;
-    
-    // 检查这些索引变量是否在 GEN 中被定义
-    for (const auto& def : GEN) {
-        if (indexVars.find(def.var) != indexVars.end()) {
-            return true; // 至少有一个索引变量被重新定义
-        }
+inline bool areIndexVarsRedefined(const XCExpr* lval,
+                                  const std::unordered_set<Def, DefHash>& GEN) {
+  if (!lval)
+    return false;
+
+  std::unordered_set<const void*> indexVars;
+  extractIndexVars(lval, indexVars);
+
+  if (indexVars.empty())
+    return false;
+
+  // 检查这些索引变量是否在 GEN 中被定义
+  for (const auto& def : GEN) {
+    if (indexVars.find(def.var) != indexVars.end()) {
+      return true;  // 至少有一个索引变量被重新定义
     }
-    
-    return false; // 索引变量没有被重新定义
+  }
+
+  return false;  // 索引变量没有被重新定义
 }
 
 // 辅助函数：获取定义对应的赋值语句的左值表达式
 inline const XCExpr* getDefLValue(const Def& def) {
-    if (auto *ba = dynamic_cast<const XCBlockingAssign*>(def.site)) {
-        return ba->GetLeft();
-    } else if (auto *nba = dynamic_cast<const XCNonBlockingAssign*>(def.site)) {
-        return nba->GetLeft();
-    } else if (auto *ca = dynamic_cast<const XCAssign*>(def.site)) {
-        return ca->GetLeft();
-    } else if (auto *force = dynamic_cast<const XCForce*>(def.site)) {
-        return force->GetLeft();
-    }
-    return nullptr;
+  if (auto* ba = dynamic_cast<const XCBlockingAssign*>(def.site)) {
+    return ba->GetLeft();
+  } else if (auto* nba = dynamic_cast<const XCNonBlockingAssign*>(def.site)) {
+    return nba->GetLeft();
+  } else if (auto* ca = dynamic_cast<const XCAssign*>(def.site)) {
+    return ca->GetLeft();
+  } else if (auto* force = dynamic_cast<const XCForce*>(def.site)) {
+    return force->GetLeft();
+  }
+  return nullptr;
 }
 
-
-
 // 为 RD 计算每个基本块的 GEN/KILL
-inline void computeGenRD(BasicBlock& bb, typename Solver<Def,DefHash>::State& S) {
-    // 1) 扫本块语句，按顺序遇到定义：GEN 加入新定义
-    //    处理所有赋值语句类型：阻塞赋值、非阻塞赋值、过程连续赋值、强制赋值
-    for (auto& sref : bb.stmts) {
-        if (auto *ba = dynamic_cast<XCBlockingAssign*>(sref.stmt)) {
-            auto* lv = ba->GetLeft();
-            auto defVar = pickDefinedVar(lv);
-            if (!defVar) continue;
-            S.GEN.insert({defVar, ba});
-        } else if (auto *nba = dynamic_cast<XCNonBlockingAssign*>(sref.stmt)) {
-            auto* lv = nba->GetLeft();
-            auto defVar = pickDefinedVar(lv);
-            if (!defVar) continue;
-            S.GEN.insert({defVar, nba});
-        } else if (auto *ca = dynamic_cast<XCAssign*>(sref.stmt)) {
-            auto* lv = ca->GetLeft();
-            auto defVar = pickDefinedVar(lv);
-            if (!defVar) continue;
-            S.GEN.insert({defVar, ca});
-        } else if (auto *force = dynamic_cast<XCForce*>(sref.stmt)) {
-            // 强制赋值语句：force left = right
-            auto* lv = force->GetLeft();
-            auto defVar = pickDefinedVar(lv);
-            if (!defVar) continue;
-            S.GEN.insert({defVar, force});
-        }
+inline void computeGenRD(BasicBlock& bb,
+                         typename Solver<Def, DefHash>::State& S) {
+  // 1) 扫本块语句，按顺序遇到定义：GEN 加入新定义
+  //    处理所有赋值语句类型：阻塞赋值、非阻塞赋值、过程连续赋值、强制赋值
+  for (auto& sref : bb.stmts) {
+    if (auto* ba = dynamic_cast<XCBlockingAssign*>(sref.stmt)) {
+      auto* lv = ba->GetLeft();
+      auto defVar = df::pickDefinedVar(lv);
+      if (!defVar)
+        continue;
+      S.GEN.emplace(defVar, ba);
+    } else if (auto* nba = dynamic_cast<XCNonBlockingAssign*>(sref.stmt)) {
+      auto* lv = nba->GetLeft();
+      auto defVar = df::pickDefinedVar(lv);
+      if (!defVar)
+        continue;
+      S.GEN.emplace(defVar, nba);
+    } else if (auto* ca = dynamic_cast<XCAssign*>(sref.stmt)) {
+      auto* lv = ca->GetLeft();
+      auto defVar = df::pickDefinedVar(lv);
+      if (!defVar)
+        continue;
+      S.GEN.emplace(defVar, ca);
+    } else if (auto* force = dynamic_cast<XCForce*>(sref.stmt)) {
+      // 强制赋值语句：force left = right
+      auto* lv = force->GetLeft();
+      auto defVar = df::pickDefinedVar(lv);
+      if (!defVar)
+        continue;
+      S.GEN.emplace(defVar, force);
     }
-    
+  }
 }
 
 // 在所有块的 GEN 计算完后，填充所有块的 KILL
 // KILL[B] = 所有其他块中对块 B 中定义的变量的定义
-inline void computeKillRD(const CFG& cfg, 
-                           std::unordered_map<int, typename Solver<Def,DefHash>::State>& states) {
-    // 第一步：收集所有定义：变量 -> 所有定义该变量的 (block_id, Def) 对
-    std::unordered_map<const void*, std::vector<std::pair<int, Def>>> varToDefs;
-    for (auto& uptr : cfg.blocks) {
-        auto& bb = *uptr;
-        auto& S = states[bb.id];
-        for (const auto& def : S.GEN) {
-            varToDefs[def.var].push_back({bb.id, def});
-        }
+inline void computeKillRD(
+    const CFG& cfg,
+    std::unordered_map<int, typename Solver<Def, DefHash>::State>& states) {
+  // 第一步：收集所有定义：变量 -> 所有定义该变量的 (block_id, Def) 对
+  std::unordered_map<const void*, std::vector<std::pair<int, Def>>> varToDefs;
+  for (auto& uptr : cfg.blocks) {
+    auto& bb = *uptr;
+    auto& S = states[bb.id];
+    for (const auto& def : S.GEN) {
+      varToDefs[def.var].push_back({bb.id, def});
     }
-    
-    // 第二步：对于每个块 B，计算 KILL[B]：所有其他块中对 B 中定义的变量的定义
-    for (auto& uptr : cfg.blocks) {
-        auto& bb = *uptr;
-        auto& S = states[bb.id];
-        S.KILL.clear();
-        
-        // 对于块 B 中定义的每个变量
-        for (const auto& def : S.GEN) {
-            // 找到所有其他块中对这个变量的定义
-            auto it = varToDefs.find(def.var);
-            if (it != varToDefs.end()) {
-                for (const auto& [otherBlockId, otherDef] : it->second) {
-                    // 排除本块自己的定义（本块的定义在 GEN 中，不在 KILL 中）
-                    if (otherBlockId != bb.id) {
-                        S.KILL.insert(otherDef);
-                    }
-                }
-            }
+  }
+
+  // 第二步：对于每个块 B，计算 KILL[B]：所有其他块中对 B 中定义的变量的定义
+  for (auto& uptr : cfg.blocks) {
+    auto& bb = *uptr;
+    auto& S = states[bb.id];
+    S.KILL.clear();
+
+    // 对于块 B 中定义的每个变量
+    for (const auto& def : S.GEN) {
+      // 找到所有其他块中对这个变量的定义
+      auto it = varToDefs.find(def.var);
+      if (it != varToDefs.end()) {
+        for (const auto& [otherBlockId, otherDef] : it->second) {
+          // 排除本块自己的定义（本块的定义在 GEN 中，不在 KILL 中）
+          if (otherBlockId != bb.id) {
+            S.KILL.insert(otherDef);
+          }
         }
+      }
     }
+  }
 }
 
 // —— 自定义转移：OUT = GEN ∪ (IN - KILL(varEq))
@@ -305,117 +326,123 @@ inline void computeKillRD(const CFG& cfg,
 // 进一步改进：区分常量索引和变量索引
 //   - 常量索引（如 h[0]）：可以精确匹配，h[0] 只 KILL h[0]，不 KILL h[1]
 //   - 变量索引（如 h[i]）：保守处理，h[i] 不 KILL 其他数组元素赋值
-inline std::unordered_set<Def,DefHash>
-transferRD(const std::unordered_set<Def,DefHash>& IN,
-           const std::unordered_set<Def,DefHash>& GEN,
-           const std::unordered_set<Def,DefHash>& /*KILL placeholder*/) {
-    auto OUT = GEN; // 先放入本块最新定义
-    
-    // 检查 GEN 中的定义是否为数组元素赋值，以及是否为常量索引
-    std::unordered_set<const void*> genVars;
-    std::unordered_map<const void*, bool> genIsArrayElement; // 记录每个变量在 GEN 中是否为数组元素赋值
-    std::unordered_map<const void*, bool> genHasConstantIndex; // 记录是否为常量索引
-    
-    for (const auto &g : GEN) {
-        genVars.insert(g.var);
-        const XCExpr* lval = getDefLValue(g);
-        bool isArrayElem = isArrayElementWrite(lval);
-        genIsArrayElement[g.var] = isArrayElem;
-        if (isArrayElem) {
-            genHasConstantIndex[g.var] = hasConstantIndex(lval);
-        }
+inline std::unordered_set<Def, DefHash> transferRD(
+    const std::unordered_set<Def, DefHash>& IN,
+    const std::unordered_set<Def, DefHash>& GEN,
+    const std::unordered_set<Def, DefHash>& /*KILL placeholder*/) {
+  auto OUT = GEN;  // 先放入本块最新定义
+
+  // 检查 GEN 中的定义是否为数组元素赋值，以及是否为常量索引
+  std::unordered_set<const void*> genVars;
+  std::unordered_map<const void*, bool>
+      genIsArrayElement;  // 记录每个变量在 GEN 中是否为数组元素赋值
+  std::unordered_map<const void*, bool>
+      genHasConstantIndex;  // 记录是否为常量索引
+
+  for (const auto& g : GEN) {
+    genVars.insert(g.var);
+    const XCExpr* lval = getDefLValue(g);
+    bool isArrayElem = isArrayElementWrite(lval);
+    genIsArrayElement[g.var] = isArrayElem;
+    if (isArrayElem) {
+      genHasConstantIndex[g.var] = hasConstantIndex(lval);
     }
-    
-    // 删除同变量旧定义，再加上其它 IN
-    // 对于数组元素赋值，区分常量索引和变量索引的处理
-    auto isKilledByGen = [&](const Def& dIn) -> bool {
-        if (genVars.find(dIn.var) == genVars.end()) return false;
-        
-        // 如果 GEN 中对该变量的定义是完整赋值（非数组元素），则 KILL IN 中的所有定义
-        if (!genIsArrayElement[dIn.var]) {
-            return true;
-        }
-        
-        // 如果 GEN 中是数组元素赋值
-        const XCExpr* inLval = getDefLValue(dIn);
-        bool inIsArrayElem = isArrayElementWrite(inLval);
-        
-        if (!inIsArrayElem) {
-            // IN 中是完整赋值，但 GEN 中是数组元素赋值，则不 KILL（部分写不影响完整写）
-            return false;
-        }
-        
-        // IN 和 GEN 都是数组元素赋值
-        bool genIsConst = genHasConstantIndex[dIn.var];
-        bool inIsConst = hasConstantIndex(inLval);
-        
-        if (genIsConst && inIsConst) {
-            // 两者都是常量索引：需要精确匹配索引表达式
-            // 找到 GEN 中对应的定义
-            const XCExpr* genLval = nullptr;
-            for (const auto& g : GEN) {
-                if (g.var == dIn.var) {
-                    genLval = getDefLValue(g);
-                    break;
-                }
-            }
-            
-            if (genLval) {
-                // 比较索引表达式的字符串表示（简化方法）
-                // 更精确的方法是解析并比较索引值，但这里先使用字符串比较
-                XCString genStr = genLval->GetPrettyPrintedString();
-                XCString inStr = inLval->GetPrettyPrintedString();
-                return genStr == inStr; // 索引相同才 KILL
-            }
-        } else {
-            // 至少有一个是变量索引：检查索引变量是否在 GEN 中被重新定义
-            // 找到 GEN 中对应的定义
-            const XCExpr* genLval = nullptr;
-            for (const auto& g : GEN) {
-                if (g.var == dIn.var) {
-                    genLval = getDefLValue(g);
-                    break;
-                }
-            }
-            
-            if (genLval) {
-                // 提取 IN 和 GEN 中的索引变量
-                std::unordered_set<const void*> inIndexVars, genIndexVars;
-                extractIndexVars(inLval, inIndexVars);
-                extractIndexVars(genLval, genIndexVars);
-                
-                // 如果索引变量集合不同，不 KILL（如 h[i] vs h[j]）
-                if (inIndexVars != genIndexVars) {
-                    return false;
-                }
-                
-                // 如果索引变量集合相同（如 h[i] vs h[i]），检查这些索引变量是否在 GEN 中被重新定义
-                // 如果索引变量被重新定义，则不 KILL（因为 i 可能变化，h[i] 可能访问不同元素）
-                // 如果索引变量没有被重新定义，则可以 KILL（因为 i 不变，h[i] 访问同一元素）
-                bool indexVarsRedefined = areIndexVarsRedefined(inLval, GEN);
-                if (indexVarsRedefined) {
-                    return false; // 索引变量被重新定义，不 KILL
-                }
-                
-                // 索引变量没有被重新定义，且索引表达式相同，可以 KILL
-                // 比较索引表达式的字符串表示以确认
-                XCString genStr = genLval->GetPrettyPrintedString();
-                XCString inStr = inLval->GetPrettyPrintedString();
-                return genStr == inStr; // 索引表达式相同且索引变量未重新定义，则 KILL
-            }
-        }
-        
-        // 如果无法找到 GEN 中对应的定义，保守处理：不 KILL
-        return false;
-    };
-    
-    for (const auto &d : IN) {
-        if (!isKilledByGen(d)) {
-            OUT.insert(d);
-        }
+  }
+
+  // 删除同变量旧定义，再加上其它 IN
+  // 对于数组元素赋值，区分常量索引和变量索引的处理
+  auto isKilledByGen = [&](const Def& dIn) -> bool {
+    if (genVars.find(dIn.var) == genVars.end())
+      return false;
+
+    // 如果 GEN 中对该变量的定义是完整赋值（非数组元素），则 KILL IN
+    // 中的所有定义
+    if (!genIsArrayElement[dIn.var]) {
+      return true;
     }
-    
-    return OUT;
+
+    // 如果 GEN 中是数组元素赋值
+    const XCExpr* inLval = getDefLValue(dIn);
+    bool inIsArrayElem = isArrayElementWrite(inLval);
+
+    if (!inIsArrayElem) {
+      // IN 中是完整赋值，但 GEN 中是数组元素赋值，则不
+      // KILL（部分写不影响完整写）
+      return false;
+    }
+
+    // IN 和 GEN 都是数组元素赋值
+    bool genIsConst = genHasConstantIndex[dIn.var];
+    bool inIsConst = hasConstantIndex(inLval);
+
+    if (genIsConst && inIsConst) {
+      // 两者都是常量索引：需要精确匹配索引表达式
+      // 找到 GEN 中对应的定义
+      const XCExpr* genLval = nullptr;
+      for (const auto& g : GEN) {
+        if (g.var == dIn.var) {
+          genLval = getDefLValue(g);
+          break;
+        }
+      }
+
+      if (genLval) {
+        // 比较索引表达式的字符串表示（简化方法）
+        // 更精确的方法是解析并比较索引值，但这里先使用字符串比较
+        XCString genStr = genLval->GetPrettyPrintedString();
+        XCString inStr = inLval->GetPrettyPrintedString();
+        return genStr == inStr;  // 索引相同才 KILL
+      }
+    } else {
+      // 至少有一个是变量索引：检查索引变量是否在 GEN 中被重新定义
+      // 找到 GEN 中对应的定义
+      const XCExpr* genLval = nullptr;
+      for (const auto& g : GEN) {
+        if (g.var == dIn.var) {
+          genLval = getDefLValue(g);
+          break;
+        }
+      }
+
+      if (genLval) {
+        // 提取 IN 和 GEN 中的索引变量
+        std::unordered_set<const void*> inIndexVars, genIndexVars;
+        extractIndexVars(inLval, inIndexVars);
+        extractIndexVars(genLval, genIndexVars);
+
+        // 如果索引变量集合不同，不 KILL（如 h[i] vs h[j]）
+        if (inIndexVars != genIndexVars) {
+          return false;
+        }
+
+        // 如果索引变量集合相同（如 h[i] vs h[i]），检查这些索引变量是否在 GEN
+        // 中被重新定义 如果索引变量被重新定义，则不 KILL（因为 i 可能变化，h[i]
+        // 可能访问不同元素） 如果索引变量没有被重新定义，则可以 KILL（因为 i
+        // 不变，h[i] 访问同一元素）
+        bool indexVarsRedefined = areIndexVarsRedefined(inLval, GEN);
+        if (indexVarsRedefined) {
+          return false;  // 索引变量被重新定义，不 KILL
+        }
+
+        // 索引变量没有被重新定义，且索引表达式相同，可以 KILL
+        // 比较索引表达式的字符串表示以确认
+        XCString genStr = genLval->GetPrettyPrintedString();
+        XCString inStr = inLval->GetPrettyPrintedString();
+        return genStr == inStr;  // 索引表达式相同且索引变量未重新定义，则 KILL
+      }
+    }
+
+    // 如果无法找到 GEN 中对应的定义，保守处理：不 KILL
+    return false;
+  };
+
+  for (const auto& d : IN) {
+    if (!isKilledByGen(d)) {
+      OUT.insert(d);
+    }
+  }
+
+  return OUT;
 }
 
-} // namespace df
+}  // namespace df
